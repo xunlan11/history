@@ -31,13 +31,18 @@
     });
   }
 
-  async function start() {
-    const slot = document.querySelector("#registration-fragment-slot");
-    if (!slot) throw new Error("页面缺少登记片段插槽");
-    const url = new URL("partials/registration.html", document.baseURI);
+  async function loadFragment(slotSelector, path) {
+    const slot = document.querySelector(slotSelector);
+    if (!slot) throw new Error(`页面缺少片段插槽：${slotSelector}`);
+    const url = new URL(path, document.baseURI);
     const response = await fetch(url, { cache: "no-store" });
     if (!response.ok) throw new Error(`公共片段加载失败：${url.pathname}（${response.status}）`);
     slot.innerHTML = await response.text();
+  }
+
+  async function start() {
+    await loadFragment("#registration-fragment-slot", "partials/registration.html");
+    await loadFragment("#settings-fragment-slot", "partials/settings.html");
     for (const path of scripts) {
       await loadScript(path);
     }

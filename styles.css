@@ -103,10 +103,18 @@ button {
 
 .reader-compare {
   --reader-compare-column-gap: 14px;
+  /* 左右两栏可拖动改宽；第三栏始终取剩余空间 */
+  --reader-original-column: minmax(0, 1fr);
+  --reader-text-column: minmax(0, 1fr);
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns:
+    var(--reader-original-column)
+    var(--reader-compare-column-gap)
+    var(--reader-text-column)
+    var(--reader-compare-column-gap)
+    minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
-  gap: 16px var(--reader-compare-column-gap);
+  gap: 16px 0;
   width: 100%;
   min-height: 0;
 }
@@ -117,11 +125,11 @@ button {
 }
 
 .reader-text-heading {
-  grid-area: 1 / 2;
+  grid-area: 1 / 3;
 }
 
 .reader-annotation-heading {
-  grid-area: 1 / 3;
+  grid-area: 1 / 5;
 }
 
 .reader-original-panel {
@@ -129,24 +137,79 @@ button {
 }
 
 .reader-text-panel {
-  grid-area: 2 / 2;
+  grid-area: 2 / 3;
 }
 
 .reader-annotation-panel {
-  grid-area: 2 / 3;
+  grid-area: 2 / 5;
 }
 
 /* 折叠某侧时，整理文本栏的边缘扩展到原侧栏边缘 */
 .reader-compare.is-original-collapsed .reader-text-panel {
-  grid-column: 1 / 3;
+  grid-column: 1 / 4;
 }
 
 .reader-compare.is-annotation-collapsed .reader-text-panel {
-  grid-column: 2 / 4;
+  grid-column: 3 / 6;
 }
 
 .reader-compare.is-original-collapsed.is-annotation-collapsed .reader-text-panel {
   grid-column: 1 / -1;
+}
+
+/* 两条栏间分隔带：拖动只改相邻两栏宽度 */
+.reader-column-resizer {
+  position: relative;
+  z-index: 3;
+  grid-row: 1 / -1;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.reader-column-resizer[data-reader-column-resizer="original"] {
+  grid-column: 2;
+}
+
+.reader-column-resizer[data-reader-column-resizer="annotation"] {
+  grid-column: 4;
+}
+
+/* 悬停/拖动/键盘聚焦时显示一条实线，平时与列间空隙一致 */
+.reader-column-resizer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: transparent;
+  transition: background-color 120ms ease;
+}
+
+.reader-column-resizer:hover::before,
+.reader-column-resizer:focus-visible::before,
+.reader-column-resizer.is-dragging::before {
+  background: var(--primary);
+}
+
+.reader-column-resizer:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  border-radius: 2px;
+}
+
+/* 折叠一侧后该侧没有可调整的边界 */
+.reader-compare.is-original-collapsed .reader-column-resizer[data-reader-column-resizer="original"],
+.reader-compare.is-annotation-collapsed .reader-column-resizer[data-reader-column-resizer="annotation"],
+.reader-compare.is-original-collapsed.is-annotation-collapsed .reader-column-resizer {
+  display: none;
+}
+
+body.is-reader-column-dragging,
+body.is-reader-column-dragging * {
+  cursor: col-resize !important;
+  user-select: none;
 }
 
 .panel {
@@ -1232,11 +1295,12 @@ button:focus-visible {
 }
 
 .reader-page-jump input {
-  width: 48px;
+  width: 56px;
   min-height: 30px;
   padding: 2px 6px;
   border-radius: 6px;
   text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
 .reader-page-jump span {
@@ -2705,6 +2769,10 @@ a.citation:hover {
     grid-area: auto;
   }
 
+  .reader-column-resizer {
+    display: none;
+  }
+
   .reader-compare.is-original-collapsed .reader-text-panel,
   .reader-compare.is-annotation-collapsed .reader-text-panel,
   .reader-compare.is-original-collapsed.is-annotation-collapsed .reader-text-panel {
@@ -2980,6 +3048,15 @@ body {
   flex: 0 0 auto;
   font-size: 13px;
   font-weight: 700;
+}
+
+.settings-reset-layout:disabled,
+.settings-reset-layout:disabled:hover {
+  border-color: var(--line);
+  background: var(--surface-2);
+  color: var(--muted);
+  cursor: not-allowed;
+  opacity: 0.6;
 }
 
 .settings-dialog {
@@ -3434,7 +3511,7 @@ body.home-resizing-row .home-resizer-row::after {
 }
 
 .home-resizer-dock {
-  top: -7px;
+  top: -14px;
 }
 
 body.home-resizing-col,
@@ -4019,6 +4096,12 @@ body.home-resizing-row * {
   position: relative;
   margin-top: 0;
   padding-bottom: 0;
+}
+
+/* 中栏两框的阴影在中栏内只会落在中间的 14px 空隙里，去掉后空隙与页面背景同色 */
+#library-view .message-panel,
+#library-view .smart-input-box {
+  box-shadow: none;
 }
 
 #library-view .smart-input-box {

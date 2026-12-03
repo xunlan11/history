@@ -147,6 +147,192 @@ function toggleReaderSidebarCard(key) {
   setReaderSidebarCardExpanded(key, !cards[key]);
 }
 
+// 单栏最小宽度；三栏布局窄于该值时不参与拖动。
+const READER_COLUMN_MIN_WIDTH = 160;
+const READER_COLUMN_KEYBOARD_STEP = 16;
+
+function normalizeReaderColumnWidths(value) {
+  const source = value && typeof value === "object" ? value : {};
+  const original = Number(source.original);
+  const text = Number(source.text);
+  return {
+    original: Number.isFinite(original) && original >= READER_COLUMN_MIN_WIDTH ? original : null,
+    text: Number.isFinite(text) && text >= READER_COLUMN_MIN_WIDTH ? text : null,
+  };
+}
+
+function loadReaderColumnWidths() {
+  try {
+    return normalizeReaderColumnWidths(
+      JSON.parse(localStorage.getItem(READER_COLUMN_WIDTHS_STORAGE_KEY)),
+    );
+  } catch {
+    return { original: null, text: null };
+  }
+}
+
+let readerColumnWidths = loadReaderColumnWidths();
+
+function saveReaderColumnWidths() {
+  try {
+    if (readerColumnWidths.original === null || readerColumnWidths.text === null) {
+      localStorage.removeItem(READER_COLUMN_WIDTHS_STORAGE_KEY);
+    } else {
+      localStorage.setItem(READER_COLUMN_WIDTHS_STORAGE_KEY, JSON.stringify(readerColumnWidths));
+    }
+  } catch {
+    // 存储不可用时只在当前页面内生效。
+  }
+  if (typeof syncResetPageLayoutButton === "function") {
+    syncResetPageLayoutButton();
+  }
+}
+
+function resetReaderColumnWidths() {
+  readerColumnWidths = { original: null, text: null };
+  saveReaderColumnWidths();
+  applyReaderColumnWidths();
+}
+
+function hasReaderColumnWidths() {
+  return readerColumnWidths.original !== null && readerColumnWidths.text !== null;
+}
+
+function getReaderColumnGap() {
+  if (!readerCompare) return 14;
+  const value = parseFloat(
+    getComputedStyle(readerCompare).getPropertyValue("--reader-compare-column-gap"),
+  );
+  return Number.isFinite(value) ? value : 14;
+}
+
+// 计算后的五条轨道宽度，顺序为：原始、分隔带、整理、分隔带、笺注。
+function getReaderCompareColumnWidths() {
+  if (!readerCompare) return [];
+  return getComputedStyle(readerCompare)
+    .gridTemplateColumns.split(/\s+/)
+    .map((track) => parseFloat(track))
+    .filter((width) => Number.isFinite(width));
+}
+
+function isReaderColumnResizeEnabled() {
+  return Boolean(readerCompare) && !window.matchMedia("(max-width: 980px)").matches;
+}
+
+// 按当前容器宽度收窄已保存的栏宽，避免侧栏展开或窗口变窄时撑出容器。
+function applyReaderColumnWidths() {
+  if (!readerCompare) return;
+  const { original, text } = readerColumnWidths;
+  if (original === null || text === null) {
+    readerCompare.style.removeProperty("--reader-original-column");
+    readerCompare.style.removeProperty("--reader-text-column");
+    return;
+  }
+  const available = readerCompare.clientWidth - getReaderColumnGap() * 2 - READER_COLUMN_MIN_WIDTH;
+  const total = original + text;
+  const scale = available > 0 && total > available ? available / total : 1;
+  const originalWidth = Math.max(READER_COLUMN_MIN_WIDTH, Math.round(original * scale));
+  const textWidth = Math.max(READER_COLUMN_MIN_WIDTH, Math.round(text * scale));
+  readerCompare.style.setProperty("--reader-original-column", `${originalWidth}px`);
+  readerCompare.style.setProperty("--reader-text-column", `${textWidth}px`);
+}
+
+// 拖动原始/整理的边界：两栏总宽不变，笺注栏不动。
+function resizeReaderColumnByOriginal(startOriginal, startText, delta) {
+  const total = startOriginal + startText;
+  const original = Math.min(
+    Math.max(startOriginal + delta, READER_COLUMN_MIN_WIDTH),
+    total - READER_COLUMN_MIN_WIDTH,
+  );
+  return { original, text: total - original };
+}
+
+// 拖动整理/笺注的边界：原始栏不动，笺注栏吸收变化。
+function resizeReaderColumnByText(startText, startAnnotation, delta) {
+  const maxText = startText + Math.max(startAnnotation - READER_COLUMN_MIN_WIDTH, 0);
+  const text = Math.min(
+    Math.max(startText + delta, READER_COLUMN_MIN_WIDTH),
+    Math.max(maxText, READER_COLUMN_MIN_WIDTH),
+  );
+  return { text };
+}
+
+function writeReaderColumnWidths(original, text) {
+  if (!readerCompare) return;
+  readerCompare.style.setProperty("--reader-original-column", `${Math.round(original)}px`);
+  readerCompare.style.setProperty("--reader-text-column", `${Math.round(text)}px`);
+}
+
+function commitReaderColumnWidths(original, text) {
+  readerColumnWidths = { original: Math.round(original), text: Math.round(text) };
+  saveReaderColumnWidths();
+  applyReaderColumnWidths();
+}
+
+document.querySelectorAll("[data-reader-column-resizer]").forEach((handle) => {
+  const kind = handle.dataset.readerColumnResizer;
+
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || !isReaderColumnResizeEnabled()) return;
+    const columns = getReaderCompareColumnWidths();
+    if (columns.length < 5) return;
+    const startX = event.clientX;
+    const startOriginal = columns[0];
+    const startText = columns[2];
+    const startAnnotation = columns[4];
+    let currentOriginal = startOriginal;
+    let currentText = startText;
+
+    const onMove = (moveEvent) => {
+      const delta = moveEvent.clientX - startX;
+      if (kind === "original") {
+        const next = resizeReaderColumnByOriginal(startOriginal, startText, delta);
+        currentOriginal = next.original;
+        currentText = next.text;
+      } else {
+        currentText = resizeReaderColumnByText(startText, startAnnotation, delta).text;
+      }
+      writeReaderColumnWidths(currentOriginal, currentText);
+    };
+
+    const finish = () => {
+      handle.removeEventListener("pointermove", onMove);
+      handle.classList.remove("is-dragging");
+      document.body.classList.remove("is-reader-column-dragging");
+      if (handle.hasPointerCapture?.(event.pointerId)) {
+        handle.releasePointerCapture(event.pointerId);
+      }
+      commitReaderColumnWidths(currentOriginal, currentText);
+    };
+
+    handle.setPointerCapture?.(event.pointerId);
+    handle.classList.add("is-dragging");
+    document.body.classList.add("is-reader-column-dragging");
+    handle.addEventListener("pointermove", onMove);
+    handle.addEventListener("pointerup", finish, { once: true });
+    handle.addEventListener("pointercancel", finish, { once: true });
+    event.preventDefault();
+  });
+
+  handle.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    if (!isReaderColumnResizeEnabled()) return;
+    const columns = getReaderCompareColumnWidths();
+    if (columns.length < 5) return;
+    const delta = (event.key === "ArrowRight" ? 1 : -1) * READER_COLUMN_KEYBOARD_STEP;
+    if (kind === "original") {
+      const next = resizeReaderColumnByOriginal(columns[0], columns[2], delta);
+      commitReaderColumnWidths(next.original, next.text);
+    } else {
+      const next = resizeReaderColumnByText(columns[2], columns[4], delta);
+      commitReaderColumnWidths(columns[0], next.text);
+    }
+    event.preventDefault();
+  });
+});
+
+window.addEventListener("resize", applyReaderColumnWidths);
+
 function applyReaderPanelState() {
   const { sidebarCollapsed, originalCollapsed, annotationCollapsed } = readerPanelState;
   readerLayout?.classList.toggle("is-sidebar-collapsed", sidebarCollapsed);
@@ -170,6 +356,7 @@ function applyReaderPanelState() {
     readerAnnotationToggle.setAttribute("aria-expanded", String(!annotationCollapsed));
     readerAnnotationToggle.setAttribute("aria-label", annotationCollapsed ? "展开笺注" : "折叠笺注");
   }
+  applyReaderColumnWidths();
 }
 
 function toggleReaderPanel(panel) {

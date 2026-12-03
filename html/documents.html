@@ -20,6 +20,13 @@
             <div class="documents-actions">
               <button class="ghost-link shelf-rename-current" id="rename-shelf-folder" type="button" aria-label="重命名当前文件夹">✎</button>
               <span class="documents-count" id="all-document-count">共 0 项</span>
+              <button class="ghost-link settings-button icon-text-button" id="open-settings" type="button" aria-haspopup="dialog" aria-controls="settings-dialog">
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                  <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.5a2 2 0 0 1-1 1.73l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.09a2 2 0 0 1-1-1.73v-.5a2 2 0 0 1 1-1.72l.15-.1a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2Z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+                设置
+              </button>
             </div>
           </header>
 
@@ -30,6 +37,7 @@
 
     <div id="delete-fragment-slot" data-title="删除文献"></div>
     <div id="registration-fragment-slot"></div>
+    <div id="settings-fragment-slot"></div>
     <script src="../js/bootstrap.js"></script>
   </body>
 </html>

@@ -16,6 +16,7 @@ const SITE_STORAGE_PREFIX = SITE_ID === "history" ? "modernMilitaryHistory" : `w
 const STORAGE_KEY = `${SITE_STORAGE_PREFIX}.documents.schema10`;
 const FONT_STORAGE_KEY = `${SITE_STORAGE_PREFIX}.font.schema4`;
 const VARIANT_STORAGE_KEY = `${SITE_STORAGE_PREFIX}.variant.schema1`;
+const READER_COLUMN_WIDTHS_STORAGE_KEY = `${SITE_STORAGE_PREFIX}.readerColumnWidths`;
 const DATA_SCHEMA_VERSION = 9;
 
 function endpoint(proxiedPath) {

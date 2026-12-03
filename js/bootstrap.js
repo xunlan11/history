@@ -82,10 +82,13 @@
   }
 
   async function startApplication() {
+    const page = document.body.dataset.page;
     const fragments = [...fragmentDefinitions];
-    if (document.body.dataset.page === "library") {
+    if (page === "library" || page === "documents") {
+      fragments.push({ slot: "#settings-fragment-slot", path: "partials/settings.html" });
+    }
+    if (page === "library") {
       fragments.push(
-        { slot: "#settings-fragment-slot", path: "partials/settings.html" },
         { slot: "#reference-documents-fragment-slot", path: "partials/reference.html" },
         { slot: "#share-fragment-slot", path: "partials/share.html" },
       );

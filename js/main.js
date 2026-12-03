@@ -10,7 +10,10 @@ fontOptionButtons.forEach((button) => {
   });
 });
 
-openSettingsButton?.addEventListener("click", () => settingsDialog?.classList.remove("hidden"));
+openSettingsButton?.addEventListener("click", () => {
+  syncResetPageLayoutButton();
+  settingsDialog?.classList.remove("hidden");
+});
 closeSettingsButton?.addEventListener("click", () => settingsDialog?.classList.add("hidden"));
 settingsDialog?.addEventListener("click", (event) => {
   if (event.target === settingsDialog) settingsDialog.classList.add("hidden");
@@ -253,20 +256,40 @@ document.querySelectorAll("[data-home-resizer]").forEach((node) => {
   });
 });
 
-const resetHomeLayoutButton = document.querySelector("#reset-home-layout");
-let resetHomeLayoutFeedbackTimer = 0;
-resetHomeLayoutButton?.addEventListener("click", () => {
-  homeLayout = {};
-  saveHomeLayout();
-  applyHomeLayout();
-  resetHomeLayoutButton.textContent = "已还原";
-  window.clearTimeout(resetHomeLayoutFeedbackTimer);
-  resetHomeLayoutFeedbackTimer = window.setTimeout(() => {
-    resetHomeLayoutButton.textContent = "还原 UI 设计";
-  }, 1400);
+const resetPageLayoutButton = document.querySelector("#reset-page-layout");
+
+// 当前页面是否有可还原的布局改动：首页看 homeLayout，阅览器看三栏宽度，文献库页没有可调项。
+function hasResetPageLayout() {
+  const page = document.body.dataset.page;
+  if (page === "library") {
+    return Object.keys(homeLayout).length > 0;
+  }
+  if (page === "reader" && typeof hasReaderColumnWidths === "function") {
+    return hasReaderColumnWidths();
+  }
+  return false;
+}
+
+function syncResetPageLayoutButton() {
+  const button = resetPageLayoutButton;
+  if (!button) return;
+  button.disabled = !hasResetPageLayout();
+}
+
+resetPageLayoutButton?.addEventListener("click", () => {
+  const page = document.body.dataset.page;
+  if (page === "library") {
+    homeLayout = {};
+    saveHomeLayout();
+    applyHomeLayout();
+  } else if (page === "reader" && typeof resetReaderColumnWidths === "function") {
+    resetReaderColumnWidths();
+  }
+  syncResetPageLayoutButton();
 });
 
 applyHomeLayout();
+syncResetPageLayoutButton();
 window.addEventListener("resize", applyHomeLayout);
 if (typeof ResizeObserver === "function") {
   const homeBoard = homeLayoutNodes().board;
