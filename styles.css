@@ -2179,7 +2179,7 @@ body {
 .book-cover::after {
   left: 16px;
   right: 16px;
-  bottom: 18px;
+  bottom: 6px;
   height: 1px;
   background: rgba(255, 255, 255, 0.36);
 }
@@ -3579,12 +3579,23 @@ body.home-resizing-row * {
   gap: 10px;
 }
 
+/* 侧栏窄时让计数/「展开」整体换到下一行，保证标题不被挤没 */
+.library-sidebar .sidebar-heading {
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.library-sidebar .sidebar-shelf-actions {
+  margin-left: auto;
+}
+
 /* 标题行的「重命名当前文件夹」按钮。 */
 .shelf-rename-current {
   flex: 0 0 auto;
-  padding: 2px 4px;
+  padding: 2px 6px;
   font-size: 15px;
   line-height: 1;
+  white-space: nowrap;
 }
 
 /* 文献库页顶栏右侧：重命名按钮 + 计数。 */
@@ -4068,9 +4079,15 @@ body.home-resizing-row * {
 }
 
 .library-sidebar .document-list {
-  grid-template-columns: repeat(auto-fill, minmax(min(120px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(86px, 100%), 1fr));
   column-gap: clamp(10px, 1.5vw, 14px);
   row-gap: clamp(16px, 2.5vh, 24px);
+}
+
+/* 侧栏极窄只剩一列时，书本也不会被拉成超大尺寸 */
+.library-sidebar .book-card {
+  justify-self: center;
+  max-width: 140px;
 }
 
 .library-sidebar .book-cover {
@@ -4079,7 +4096,7 @@ body.home-resizing-row * {
 }
 
 .library-sidebar .book-title {
-  font-size: clamp(15px, 1.6vw, 19px);
+  font-size: clamp(14px, 1.15vw, 17px);
   -webkit-line-clamp: 4;
 }
 
@@ -4144,6 +4161,9 @@ body.home-resizing-row * {
 }
 
 .documents-nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   min-width: 0;
 }
 
