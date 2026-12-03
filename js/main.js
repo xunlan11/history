@@ -19,6 +19,262 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") settingsDialog?.classList.add("hidden");
 });
 
+// —— 首页布局：拖动左右栏边界与输入框上边线，尺寸保存在 localStorage ——
+const HOME_LAYOUT_STORAGE_KEY = `${SITE_STORAGE_PREFIX}.homeLayout.schema1`;
+const HOME_LAYOUT_LIMITS = {
+  leftMin: 180,
+  rightMin: 200,
+  centerMin: 280,
+  sideRatio: 0.38,
+  dockTextMin: 56,
+  messageMin: 160,
+};
+
+function clampHomeLayout(value, min, max) {
+  return Math.min(Math.max(value, min), Math.max(min, max));
+}
+
+function readHomeLayout() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(HOME_LAYOUT_STORAGE_KEY) || "{}");
+    const layout = {};
+    for (const key of ["left", "right", "dock", "dockText"]) {
+      const value = Math.round(Number(raw?.[key]));
+      if (Number.isFinite(value) && value > 0) {
+        layout[key] = value;
+      }
+    }
+    return layout;
+  } catch (_) {
+    return {};
+  }
+}
+
+let homeLayout = readHomeLayout();
+
+function saveHomeLayout() {
+  try {
+    if (Object.keys(homeLayout).length) {
+      localStorage.setItem(HOME_LAYOUT_STORAGE_KEY, JSON.stringify(homeLayout));
+    } else {
+      localStorage.removeItem(HOME_LAYOUT_STORAGE_KEY);
+    }
+  } catch (_) {
+    /* 存储不可用时只影响下次打开 */
+  }
+}
+
+function homeLayoutNodes() {
+  return {
+    view: document.querySelector("#library-view"),
+    board: document.querySelector(".home-board"),
+    center: document.querySelector(".center-stack"),
+    chat: document.querySelector(".home-sidebar.chat-sidebar"),
+    library: document.querySelector(".home-sidebar.library-sidebar"),
+    dock: document.querySelector("#smart-dock"),
+    dockInput: document.querySelector("#search-input"),
+  };
+}
+
+function setHomeLayoutVar(style, name, value) {
+  if (value) {
+    style.setProperty(name, `${Math.round(value)}px`);
+  } else {
+    style.removeProperty(name);
+  }
+}
+
+// 把保存的尺寸换算成当前窗口允许的有效值，不修改保存值，窗口变小时自动收缩。
+function applyHomeLayout() {
+  const nodes = homeLayoutNodes();
+  if (!nodes.view || !nodes.board) {
+    return;
+  }
+  const boardWidth = nodes.board.clientWidth;
+  if (!boardWidth) {
+    return;
+  }
+  const style = nodes.view.style;
+  let left = homeLayout.left;
+  let right = homeLayout.right;
+  const sideMax = boardWidth * HOME_LAYOUT_LIMITS.sideRatio;
+  const sidesMax = boardWidth - HOME_LAYOUT_LIMITS.centerMin;
+  if (left) {
+    left = clampHomeLayout(left, HOME_LAYOUT_LIMITS.leftMin, Math.min(sideMax, sidesMax));
+  }
+  if (right) {
+    right = clampHomeLayout(right, HOME_LAYOUT_LIMITS.rightMin, Math.min(sideMax, sidesMax));
+  }
+  const sidesTotal = (left || 0) + (right || 0);
+  if (sidesTotal > sidesMax) {
+    const scale = sidesMax / sidesTotal;
+    if (left) {
+      left = Math.max(HOME_LAYOUT_LIMITS.leftMin, Math.floor(left * scale));
+    }
+    if (right) {
+      right = Math.max(HOME_LAYOUT_LIMITS.rightMin, Math.floor(right * scale));
+    }
+  }
+  setHomeLayoutVar(style, "--home-left-width", left);
+  setHomeLayoutVar(style, "--home-right-width", right);
+
+  let dock = homeLayout.dock;
+  let dockText = homeLayout.dockText;
+  if (dock) {
+    const overlap = Math.max(0, dock - (dockText || dock));
+    const minDock = overlap + HOME_LAYOUT_LIMITS.dockTextMin;
+    const stackHeight = nodes.center?.clientHeight || 0;
+    const maxDock = stackHeight
+      ? Math.max(minDock, stackHeight - HOME_LAYOUT_LIMITS.messageMin)
+      : dock;
+    dock = clampHomeLayout(dock, minDock, maxDock);
+    dockText = Math.max(HOME_LAYOUT_LIMITS.dockTextMin, dock - overlap);
+  }
+  setHomeLayoutVar(style, "--home-dock-height", dock);
+  setHomeLayoutVar(style, "--home-dock-textarea-height", dockText);
+}
+
+function trackHomeLayoutDrag(startEvent, axis, onMove, onEnd) {
+  const pointerId = startEvent.pointerId;
+  const captureTarget = startEvent.currentTarget;
+  if (captureTarget?.setPointerCapture) {
+    try {
+      captureTarget.setPointerCapture(pointerId);
+    } catch (_) {
+      /* 不支持捕获时仍靠 document 监听 */
+    }
+  }
+  const move = (event) => {
+    if (event.pointerId !== pointerId) return;
+    event.preventDefault();
+    onMove(event);
+  };
+  const finish = (event) => {
+    if (event.pointerId !== pointerId) return;
+    document.removeEventListener("pointermove", move);
+    document.removeEventListener("pointerup", finish);
+    document.removeEventListener("pointercancel", finish);
+    document.body.classList.remove("home-resizing-col", "home-resizing-row");
+    onEnd?.();
+  };
+  document.addEventListener("pointermove", move, { passive: false });
+  document.addEventListener("pointerup", finish);
+  document.addEventListener("pointercancel", finish);
+  document.body.classList.add(axis === "x" ? "home-resizing-col" : "home-resizing-row");
+}
+
+function startHomeColumnResize(event, side) {
+  if (event.pointerType === "mouse" && event.button !== 0) return;
+  const nodes = homeLayoutNodes();
+  if (!nodes.board || !nodes.chat || !nodes.library || !nodes.center) return;
+  event.preventDefault();
+  const startX = event.clientX;
+  const startWidth = (side === "left" ? nodes.chat : nodes.library).getBoundingClientRect().width;
+  const centerWidth = nodes.center.getBoundingClientRect().width;
+  const boardWidth = nodes.board.clientWidth;
+  const sideMax = Math.max(0, Math.min(
+    boardWidth * HOME_LAYOUT_LIMITS.sideRatio,
+    startWidth + centerWidth - HOME_LAYOUT_LIMITS.centerMin,
+  ));
+  const min = side === "left" ? HOME_LAYOUT_LIMITS.leftMin : HOME_LAYOUT_LIMITS.rightMin;
+  trackHomeLayoutDrag(event, "x", (moveEvent) => {
+    const delta = moveEvent.clientX - startX;
+    const next = clampHomeLayout(side === "left" ? startWidth + delta : startWidth - delta, min, sideMax);
+    if (side === "left") {
+      homeLayout.left = Math.round(next);
+    } else {
+      homeLayout.right = Math.round(next);
+    }
+    applyHomeLayout();
+  }, saveHomeLayout);
+}
+
+function startHomeDockResize(event) {
+  if (event.pointerType === "mouse" && event.button !== 0) return;
+  const nodes = homeLayoutNodes();
+  if (!nodes.dock || !nodes.center || !nodes.dockInput) return;
+  event.preventDefault();
+  const startY = event.clientY;
+  const startDock = nodes.dock.getBoundingClientRect().height;
+  const startText = nodes.dockInput.getBoundingClientRect().height;
+  const overlap = Math.max(0, startDock - startText);
+  const minDock = overlap + HOME_LAYOUT_LIMITS.dockTextMin;
+  const stackHeight = nodes.center.getBoundingClientRect().height;
+  const maxDock = Math.max(minDock, stackHeight - HOME_LAYOUT_LIMITS.messageMin);
+  trackHomeLayoutDrag(event, "y", (moveEvent) => {
+    const next = clampHomeLayout(startDock + (startY - moveEvent.clientY), minDock, maxDock);
+    homeLayout.dock = Math.round(next);
+    homeLayout.dockText = Math.round(Math.max(HOME_LAYOUT_LIMITS.dockTextMin, next - overlap));
+    applyHomeLayout();
+  }, saveHomeLayout);
+}
+
+function nudgeHomeLayout(target, key, step) {
+  const nodes = homeLayoutNodes();
+  if (!nodes.board) return false;
+  if (target === "dock") {
+    if (key !== "ArrowUp" && key !== "ArrowDown") return false;
+    if (!nodes.dock) return false;
+    const startDock = nodes.dock.getBoundingClientRect().height;
+    const startText = nodes.dockInput?.getBoundingClientRect().height || 0;
+    const overlap = Math.max(0, startDock - startText);
+    const next = Math.max(overlap + HOME_LAYOUT_LIMITS.dockTextMin,
+      startDock + (key === "ArrowUp" ? step : -step));
+    homeLayout.dock = Math.round(next);
+    homeLayout.dockText = Math.round(Math.max(HOME_LAYOUT_LIMITS.dockTextMin, next - overlap));
+  } else {
+    if (key !== "ArrowLeft" && key !== "ArrowRight") return false;
+    const isLeft = target === "left";
+    const node = isLeft ? nodes.chat : nodes.library;
+    if (!node) return false;
+    const delta = (key === "ArrowRight" ? 1 : -1) * step;
+    const width = node.getBoundingClientRect().width + (isLeft ? delta : -delta);
+    const min = isLeft ? HOME_LAYOUT_LIMITS.leftMin : HOME_LAYOUT_LIMITS.rightMin;
+    homeLayout[isLeft ? "left" : "right"] = Math.round(Math.max(min, width));
+  }
+  applyHomeLayout();
+  saveHomeLayout();
+  return true;
+}
+
+document.querySelectorAll("[data-home-resizer]").forEach((node) => {
+  const target = node.dataset.homeResizer;
+  node.addEventListener("pointerdown", (event) => {
+    if (target === "dock") {
+      startHomeDockResize(event);
+    } else {
+      startHomeColumnResize(event, target);
+    }
+  });
+  node.addEventListener("keydown", (event) => {
+    if (nudgeHomeLayout(target, event.key, event.shiftKey ? 24 : 8)) {
+      event.preventDefault();
+    }
+  });
+});
+
+const resetHomeLayoutButton = document.querySelector("#reset-home-layout");
+let resetHomeLayoutFeedbackTimer = 0;
+resetHomeLayoutButton?.addEventListener("click", () => {
+  homeLayout = {};
+  saveHomeLayout();
+  applyHomeLayout();
+  resetHomeLayoutButton.textContent = "已还原";
+  window.clearTimeout(resetHomeLayoutFeedbackTimer);
+  resetHomeLayoutFeedbackTimer = window.setTimeout(() => {
+    resetHomeLayoutButton.textContent = "还原 UI 设计";
+  }, 1400);
+});
+
+applyHomeLayout();
+window.addEventListener("resize", applyHomeLayout);
+if (typeof ResizeObserver === "function") {
+  const homeBoard = homeLayoutNodes().board;
+  if (homeBoard) {
+    new ResizeObserver(() => applyHomeLayout()).observe(homeBoard);
+  }
+}
+
 document.querySelectorAll("[data-view]").forEach((button) => {
   button.addEventListener("click", () => setView(button.dataset.view));
 });
