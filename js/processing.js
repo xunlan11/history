@@ -25,7 +25,7 @@ function startProcessingPolling(item) {
   processingPollTimers.set(item.id, timer);
 }
 
-function applyBackendProcessingDocument(documentId, payload) {
+function applyBackendProcessingDocument(documentId, payload, options = {}) {
   if (!payload?.document || payload.document.id !== documentId) throw new Error("后端未返回有效的文献状态。");
   const index = documents.findIndex((entry) => entry.id === documentId);
   // 忽略请求执行期间已被删除文献的响应。
@@ -53,7 +53,7 @@ function applyBackendProcessingDocument(documentId, payload) {
     }
   }
   documents[index] = mergeDocumentUpdate(previous, incoming);
-  cacheCurrentState();
+  if (options.cache !== false) cacheCurrentState();
   return documents[index];
 }
 
@@ -80,11 +80,20 @@ async function refreshProcessingDocument(item, options = {}) {
   try {
     const result = await requestBackendProcessing(item.id);
     const beforeTask = JSON.stringify(item.processingTask || {});
-    const current = applyBackendProcessingDocument(item.id, result);
+    const beforeCard = documentCardSignature(item);
+    const beforeStatus = documentStatusSignature(item);
+    const current = applyBackendProcessingDocument(item.id, result, { cache: false });
     if (!current) return;
     if (!isProcessingTaskPending(current)) stopProcessingPolling(current.id);
-    // 轮询只带任务状态；没有变化时不必重建整页 DOM。
-    if (JSON.stringify(current.processingTask || {}) !== beforeTask) renderAll();
+    // 轮询只带任务状态；没有变化时不必重建整页 DOM，只更新变化的那张卡片。
+    if (JSON.stringify(current.processingTask || {}) !== beforeTask) {
+      const delta = createServerDelta();
+      const entry = markDocumentDelta(delta, current.id);
+      entry.card = documentCardSignature(current) !== beforeCard;
+      entry.status = !entry.card && documentStatusSignature(current) !== beforeStatus;
+      refreshAfterServerChanges(delta);
+      scheduleCurrentStateCache();
+    }
   } catch (error) {
     // 浏览器或网络错误不能修改服务端负责的任务状态。
     if ([401, 403, 404].includes(error.status)) stopProcessingPolling(item.id);

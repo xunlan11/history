@@ -6,11 +6,23 @@ const PREVIEW_LOOKAHEAD = 700;
 const DOCUMENT_DOWNLOAD_PROGRESS_URL = `${DATA_PROCESSING_URL}/download-progress`;
 const DOWNLOAD_PROGRESS_POLL_MS = 400;
 
-function openPublicDocumentPreview(item, options = {}) {
+async function openPublicDocumentPreview(item, options = {}) {
   const previewWindow = window.open("", "_blank");
   if (!previewWindow) {
     alert("浏览器拦截了预览窗口，请允许弹出窗口后再试一次。");
     return;
+  }
+  // 预览要整本正文；阅读器按页懒加载，先补齐再生成。
+  if (item && !documentPagesReady(item)) {
+    if (typeof showUploadToast === "function") showUploadToast("正在准备预览内容…", 3000);
+    await ensureDocumentPages(item.id);
+    const liveItem = getLiveDocument(item.id);
+    if (!liveItem) {
+      if (!previewWindow.closed) previewWindow.close();
+      alert("这项文献已不存在，无法预览。");
+      return;
+    }
+    item = liveItem;
   }
   return openPrintWindow(item, previewWindow, { ...options, preview: true });
 }
@@ -84,8 +96,8 @@ function setDownloadButtonProgress(button, percent, text) {
   if (fill) fill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
 }
 
-function exportPdf() {
-  const item = getSelectedDocument();
+async function exportPdf() {
+  let item = getSelectedDocument();
 
   if (!item) {
     alert("请先在文献库打开一项文献，再导出 PDF。");
@@ -98,6 +110,21 @@ function exportPdf() {
   if (!printWindow) {
     alert("浏览器拦截了导出窗口。请允许弹出窗口后再试一次。");
     return;
+  }
+
+  // 阅读器按页懒加载；导出需要整本正文，点击时再补齐。
+  if (!documentPagesReady(item)) {
+    const documentId = item.id;
+    if (typeof showUploadToast === "function") showUploadToast("正在准备导出内容…", 3000);
+    await ensureDocumentPages(documentId);
+    // 准备期间用户可能切换了文献或删除了它，导出始终针对点击时的那一本。
+    const liveItem = getLiveDocument(documentId);
+    if (!liveItem) {
+      if (!printWindow.closed) printWindow.close();
+      alert("这项文献已不存在，无法导出。");
+      return;
+    }
+    item = liveItem;
   }
 
   openPrintWindow(item, printWindow);
@@ -153,7 +180,7 @@ async function convertExportInfo(texts) {
 }
 
 async function buildPrintHtml(item, { preview = false } = {}) {
-  const sortedPages = item.pages.slice().sort((a, b) => a.pageNumber - b.pageNumber);
+  const sortedPages = sortedDocumentPages(item);
   const metadataPairs = [
     ["文献名", item.title || "未录"],
     ["著者", item.author || "未录"],

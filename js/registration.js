@@ -411,10 +411,14 @@ function describeDocumentProcessingState(documentId) {
 }
 
 function refreshDocumentCardStatusIndicators(documentId) {
+  const item = getLiveDocument(documentId);
   const uploadText = describeDocumentProcessingState(documentId);
   // 另一处来源是下载副本的后台重建进度（js/preparation.js）；上传/登记优先级更高。
   const preparationText = typeof describeDocumentPreparation === "function" ? describeDocumentPreparation(documentId) : "";
-  const text = uploadText || preparationText;
+  // 与 createBookCard 一致：没有具体进度、但后台任务仍在跑时，退回显示文献自身状态。
+  const backendStatusPending = item?.processingTask?.backendManaged &&
+    (isDocumentRegistrationPending(item) || isProcessingTaskPending(item));
+  const text = uploadText || preparationText || (backendStatusPending ? item.status : "");
 
   document.querySelectorAll(".book-card").forEach((card) => {
     if (card.dataset.documentId !== documentId) {
@@ -437,8 +441,11 @@ function refreshDocumentCardStatusIndicators(documentId) {
   });
 
   if (selectedDocumentId === documentId) {
-    const item = getLiveDocument(documentId);
-    renderReaderDetailActions(item, canEditDocument(item), readerDetailEditing);
+    // 正在编辑文献信息时不重建操作区，避免输入框和光标被打断。
+    if (!readerDetailEditing) {
+      const selected = getLiveDocument(documentId);
+      renderReaderDetailActions(selected, canEditDocument(selected), false);
+    }
     const statusNode = document.querySelector("#reader-stream-status");
     if (statusNode) {
       // 没有上传/登记进度时清空（空节点由 .inline-status:empty 隐藏），

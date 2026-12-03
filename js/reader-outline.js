@@ -3,19 +3,15 @@ const readerOutlineCache = new Map();
 const readerOutlineState = {
   documentId: null, snapshot: "", loading: false, error: "", outline: null,
   revision: 0, navigationRevision: 0, activeId: "", button: null, panel: null, bound: false,
+  refreshTimer: 0, debounceSnapshot: "",
   // 展开的条目 id；目录重新生成（快照变化）时清空，一开始只显示顶层。
   expanded: new Set(),
 };
 
-function readerOutlinePageText(page) {
-  return page?.punctuatedText || page?.ocrText || "";
-}
-
 function readerOutlineSnapshot(item) {
+  // 目录按页内容生成；这里只比对页内容版本，正文懒加载补全不算内容变化。
   return JSON.stringify([typeof currentUser === "undefined" ? "" : currentUser?.id, item?.id,
-    item?.processingRevision, item?.updatedAt,
-    (item?.pages || []).map((page) => [page.id, page.pageNumber, page.processingRevision,
-      readerOutlinePageText(page).length, readerOutlinePageText(page).slice(0, 40)])]);
+    Number(item?.__pagesRevision) || 0]);
 }
 
 function readerOutlineNode(tag, className, text) {
@@ -87,6 +83,8 @@ function renderReaderOutline() {
   const focusedRow = focused?.closest?.("[data-outline-id]");
   const restoreId = focusedRow && panel.contains(focusedRow) ? focusedRow.dataset.outlineId : "";
   const focusedToggle = focused?.closest?.("[data-outline-toggle]")?.dataset.outlineToggle || "";
+  // 列表每次重绘都会重建，滚动位置要接着上一次，翻页时目录不能跳回顶部。
+  const listScrollTop = panel.querySelector(".reader-chapter-catalog-items")?.scrollTop || 0;
   panel.setAttribute("aria-busy", String(state.loading));
   panel.replaceChildren();
   const heading = readerOutlineNode("div", "section-heading reader-chapter-catalog-heading");
@@ -155,6 +153,7 @@ function renderReaderOutline() {
   };
   outline.items.filter((entry) => entry.level === 1).forEach(appendEntry);
   panel.append(list);
+  list.scrollTop = listScrollTop;
   if (restoreId) {
     Array.from(list.querySelectorAll("[data-outline-id]"))
       .find((row) => row.dataset.outlineId === restoreId)?.focus();
@@ -164,19 +163,46 @@ function renderReaderOutline() {
   }
 }
 
+// 目录由服务端扫描整本生成；处理中的文献可能每秒都有页内容变化，
+// 等变化稳定下来再重新拉取，避免大文献持续重算目录。
+const READER_OUTLINE_REFRESH_DEBOUNCE_MS = 1500;
+
 async function syncReaderOutline(item) {
   const state = readerOutlineState;
   const snapshot = readerOutlineSnapshot(item);
   if (snapshot !== state.snapshot) {
-    if (state.documentId !== (item?.id || null)) state.navigationRevision++;
+    const sameDocument = state.documentId === (item?.id || null);
+    const hadOutline = Boolean(state.outline);
     state.snapshot = snapshot;
     state.documentId = item?.id || null;
+    if (sameDocument && hadOutline) {
+      // 保留已经展示的目录，等页内容稳定后再刷新。
+      state.error = "";
+      state.loading = false;
+      state.debounceSnapshot = snapshot;
+      window.clearTimeout(state.refreshTimer);
+      state.refreshTimer = window.setTimeout(() => {
+        state.refreshTimer = 0;
+        state.debounceSnapshot = "";
+        syncReaderOutline(getSelectedDocument());
+      }, READER_OUTLINE_REFRESH_DEBOUNCE_MS);
+      renderReaderOutline();
+      return;
+    }
+    window.clearTimeout(state.refreshTimer);
+    state.refreshTimer = 0;
+    state.debounceSnapshot = "";
+    if (!sameDocument) state.navigationRevision++;
     state.outline = null;
     state.error = "";
     state.loading = false;
     state.activeId = "";
     state.expanded.clear();
     state.revision++;
+  } else if (state.debounceSnapshot === snapshot) {
+    // 已排定「稳定后刷新」，这期间的每次重绘都不再单独拉目录。
+    renderReaderOutline();
+    return;
   }
   if (!ensureReaderOutline()) return;
   renderReaderOutline();
@@ -262,6 +288,11 @@ async function navigateReaderOutline(id) {
       readerOutlineCache.delete(state.snapshot);
       throw new Error("章节目录已更新，请重试");
     }
+    // 按页懒加载：先取回这页正文，再渲染与滚动定位。
+    if (!pageTextLoaded(page)) await ensurePageText(live, page);
+    // 等待期间用户可能已开始编辑或又点了别的目录项。
+    if (typeof readerEditing !== "undefined" && readerEditing) return false;
+    if (getSelectedDocument()?.id !== item.id || token !== state.navigationRevision) return false;
     state.activeId = id;
     selectedPageId = page.id;
     syncSelectionToUrl();
@@ -274,7 +305,9 @@ async function navigateReaderOutline(id) {
       ? readerOutlineSentence(index, entry.start) : null;
     if (sentence) {
       // 索引可能是在本次渲染之后才加载完的，重绘一次保证正文已经按句子切成节点。
-      if (typeof readerText !== "undefined" && readerText && !readerText.querySelector("[data-sentence-id]")) renderReader();
+      // 等待期间用户可能已进入编辑态，这时绝不能替换正在编辑的正文。
+      if (!readerEditing && typeof readerText !== "undefined" && readerText &&
+          !readerText.querySelector("[data-sentence-id]")) renderReader();
       if (typeof setReaderCitationSentence === "function") setReaderCitationSentence(sentence.id);
       else scrollReaderOutlineTarget(entry.start);
     } else {

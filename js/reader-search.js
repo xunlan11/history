@@ -28,8 +28,8 @@ function getReaderSearchText(page) {
 }
 
 function readerSearchSnapshot(item) {
-  return JSON.stringify([currentUser?.id, item?.id, (item?.pages || []).map((page) =>
-    [page.id, page.pageNumber, getReaderSearchText(page), page.processingRevision, page.visuals])]);
+  // 检索结果只跟页内容版本有关；正文懒加载补全本地文本不会让结果失效。
+  return JSON.stringify([currentUser?.id, item?.id, Number(item?.__pagesRevision) || 0]);
 }
 
 function createReaderSearchMatch(page, pageIndex, level, range) {
@@ -42,21 +42,51 @@ function sortReaderSearchMatches(matches) {
   return matches.sort((a, b) => a.pageIndex - b.pageIndex || a.start - b.start || a.end - b.end || a.level.localeCompare(b.level));
 }
 
+// 命中页在懒加载文献里都要单独取正文；逐页串行等太久，这里限量并发预取。
+const READER_SEARCH_PREFETCH_CONCURRENCY = 4;
+
+async function prefetchReaderHitPages(item, hits, pagesById) {
+  const pending = [], queued = new Set();
+  for (const hit of hits || []) {
+    const entry = pagesById.get(hit?.pageId);
+    if (!entry || pageTextLoaded(entry.page) || queued.has(entry.page)) continue;
+    queued.add(entry.page);
+    pending.push(entry.page);
+  }
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < pending.length) {
+      if (getSelectedDocument()?.id !== item.id) return;
+      await ensurePageText(item, pending[cursor++]);
+    }
+  };
+  await Promise.all(Array.from(
+    { length: Math.min(READER_SEARCH_PREFETCH_CONCURRENCY, pending.length) },
+    worker,
+  ));
+}
+
 async function resolveReaderMatches(item, hits) {
-  const matches = [], sources = new Map(), seen = new Set(), loadedPages = new Set();
-  const pages = item.pages.slice().sort((a, b) => a.pageNumber - b.pageNumber);
+  const matches = [], sources = new Map(), seen = new Set();
+  const textCheckedPages = new Set(), contentLoadedPages = new Set();
+  const pages = sortedDocumentPages(item);
   const pagesById = new Map(pages.map((page, pageIndex) => [page.id, { page, pageIndex }]));
+  await prefetchReaderHitPages(item, hits, pagesById);
   for (const hit of hits || []) {
     if (hit.documentId !== item.id || !Object.hasOwn(READER_SEARCH_LABELS, hit.level)) continue;
     const entry = pagesById.get(hit.pageId);
     if (!entry) continue;
+    if (!textCheckedPages.has(hit.pageId)) {
+      textCheckedPages.add(hit.pageId);
+      if (!pageTextLoaded(entry.page)) await ensurePageText(item, entry.page);
+    }
     const key = JSON.stringify([hit.pageId, hit.sourceLayer]);
     if (!sources.has(key)) {
       let source = hit.sourceLayer === "punctuatedText" ? { text: getReaderSearchText(entry.page) }
         : getReaderVisualSource(entry.page, hit.sourceLayer);
       if (!source && /^visual_caption:/.test(hit.sourceLayer) &&
-          !loadedPages.has(hit.pageId)) {
-        loadedPages.add(hit.pageId);
+          !contentLoadedPages.has(hit.pageId)) {
+        contentLoadedPages.add(hit.pageId);
         await loadReaderContent(item, entry.page);
         source = getReaderVisualSource(entry.page, hit.sourceLayer);
       }
@@ -82,10 +112,16 @@ async function resolveReaderMatches(item, hits) {
   return sortReaderSearchMatches(matches);
 }
 
+// 处理中的文献页内容会频繁变化；已有查询结果时等变化稳定再重跑检索。
+const READER_SEARCH_REFRESH_DEBOUNCE_MS = 1500;
+let readerSearchRefreshTimer = 0;
+
 function syncReaderSearch(item) {
   if (!readerSearchForm) return;
   const snapshot = readerSearchSnapshot(item);
   if (readerSearchState.documentId !== (item?.id || null)) {
+    window.clearTimeout(readerSearchRefreshTimer);
+    readerSearchRefreshTimer = 0;
     Object.assign(readerSearchState, { documentId: item?.id || null, snapshot, query: "", matches: [],
       activeId: "", loading: false, warnings: [], semanticError: "", searchError: "",
       scrollPending: false, revision: readerSearchState.revision + 1 });
@@ -93,12 +129,17 @@ function syncReaderSearch(item) {
   } else if (snapshot !== readerSearchState.snapshot) {
     readerSearchState.snapshot = snapshot;
     readerSearchState.revision += 1;
-    readerSearchState.matches = [];
-    readerSearchState.activeId = "";
     readerSearchState.loading = false;
     readerSearchState.semanticError = "";
     readerSearchState.searchError = "";
-    if (item && readerSearchState.query) runReaderSearch(readerSearchState.query);
+    if (item && readerSearchState.query) {
+      window.clearTimeout(readerSearchRefreshTimer);
+      readerSearchRefreshTimer = window.setTimeout(() => {
+        readerSearchRefreshTimer = 0;
+        const current = getSelectedDocument();
+        if (current?.id === item.id && readerSearchState.query) runReaderSearch(readerSearchState.query);
+      }, READER_SEARCH_REFRESH_DEBOUNCE_MS);
+    }
   }
   renderReaderSearchPanel();
 }
@@ -188,6 +229,8 @@ function renderReaderSearchPanel() {
       (searched && !readerSearchState.loading && !readerSearchState.matches.length ? "未找到匹配项。" : "");
   }
   readerSearchResults.setAttribute("aria-busy", String(readerSearchState.loading));
+  // 结果列表在每次重绘时重建，保留滚动位置，免得后台刷新把用户看的位置带走。
+  const resultsScrollTop = readerSearchResults.scrollTop;
   readerSearchResults.replaceChildren();
   const fragment = document.createDocumentFragment();
   const appendCells = (target, cells) => {
@@ -227,6 +270,7 @@ function renderReaderSearchPanel() {
     fragment.append(row);
   });
   readerSearchResults.append(fragment);
+  readerSearchResults.scrollTop = resultsScrollTop;
 }
 
 // 在当前筛选结果里跳转：选中目标项 → 列表高亮该行，正文也跟着圈出并滚动到该处
@@ -247,8 +291,12 @@ async function openReaderSearchMatch(id) {
   const item = getSelectedDocument();
   const match = getFilteredReaderSearchMatches().find((entry) => entry.id === id);
   const page = item?.pages.find((entry) => entry.id === match?.pageId);
+  if (!match || !page) { syncReaderSearch(item); return; }
+  if (!pageTextLoaded(page)) await ensurePageText(item, page);
+  if (typeof readerEditing !== "undefined" && readerEditing) return;
+  if (getSelectedDocument()?.id !== item.id) return;
   const source = match?.visualId ? getReaderVisualSource(page, match.sourceLayer) : { text: getReaderSearchText(page) };
-  if (!match || !page || source?.text !== match.text) { syncReaderSearch(item); return; }
+  if (source?.text !== match.text) { syncReaderSearch(item); return; }
   const revision = readerSearchState.revision;
   readerSearchState.activeId = id;
   readerSearchState.scrollPending = !match.visualId;
@@ -284,6 +332,8 @@ async function openReaderSearchMatch(id) {
 function refreshReaderSearchText() {
   const item = getSelectedDocument(), page = getSelectedPage();
   if (!readerSearchForm || !page || readerEditing || !readerText || readerText.classList.contains("is-empty")) return;
+  // 检索结果在后台重跑时不能打断正在阅读/选中的正文，高亮等下次渲染再更新。
+  if (typeof selectionWithin === "function" && selectionWithin(".reader-text")) return;
   readerText.replaceChildren();
   renderReaderText(page, getCachedReaderIndex(item, page), { evidence: false });
 }

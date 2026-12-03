@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import base64
 import binascii
@@ -22,6 +23,7 @@ from urllib.parse import quote
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from service.extract import FileExtractionError, extract_file_content
@@ -1085,6 +1087,8 @@ def page_index_entry(page: dict[str, Any]) -> dict[str, Any]:
     entry["hasText"] = bool(text)
     entry["textLength"] = len(text)
     entry["hasProcessedText"] = bool(page.get("punctuatedText"))
+    # 索引条目本身没有正文，客户端按页懒加载后再置为 True。
+    entry["__textLoaded"] = False
     return entry
 
 
@@ -3038,6 +3042,23 @@ def get_document_pages(document_id: str) -> dict[str, Any]:
         }
 
 
+@app.get("/api/documents/{document_id}/pages/{page_id}")
+def get_document_page(document_id: str, page_id: str) -> dict[str, Any]:
+    """单页正文（含资源地址），供阅读器按页懒加载。"""
+    user = current_user()
+    with database() as connection:
+        require_visible_document_page(connection, user, document_id, page_id)
+        row = connection.execute(
+            "SELECT payload FROM document_pages WHERE id=? AND document_id=? AND deleted_at IS NULL",
+            (page_id, document_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="文献页不存在或不可见")
+        page = json_load(row["payload"])
+        rehydrate_document_assets(connection, {"id": document_id, "pages": [page]})
+        return {"documentId": document_id, "page": page}
+
+
 @app.get("/api/documents/{document_id}/pages/{page_id}/reader-content")
 def get_page_reader_content(document_id: str, page_id: str):
     user = current_user()
@@ -3229,90 +3250,135 @@ def bootstrap(request: Request) -> dict[str, Any]:
         return build_snapshot(connection, user, indexed_pages=pages_index_requested(request))
 
 
-@app.get("/api/changes")
-def changes(since: int = Query(default=0)) -> dict[str, Any]:
+# 长轮询：客户端挂起等待新增量，最多等这么久，收到变化就立即返回。
+CHANGES_WAIT_DEFAULT_SECONDS = 20.0
+CHANGES_WAIT_MAX_SECONDS = 25.0
+CHANGES_WAIT_POLL_SECONDS = 1.0
+# 一次增量要带回的页正文超过这个数量时，直接让客户端重建索引状态：
+# 长时间离线期间整本文献被处理，逐页正文负载远大于重新拉一份页索引。
+CHANGES_RESET_PAGE_LIMIT = 300
+
+
+def _changes_payload(connection: sqlite3.Connection, user: dict[str, Any], since: int) -> dict[str, Any]:
     """返回 since 之后的页级变化。entity 粒度：document / page / conversation。"""
-    user = current_user()
-    with database() as connection:
-        cursor = change_cursor(connection)
-        if since < 0 or since > cursor:
-            return {"reset": True, "cursor": str(cursor)}
-        rows = connection.execute(
-            """
-            SELECT entity, entity_id, document_id, op, MAX(seq) AS seq
-            FROM change_log
-            WHERE seq > ?
-            GROUP BY entity, entity_id
-            ORDER BY seq ASC
-            """,
-            (since,),
-        ).fetchall()
-        if not rows:
-            return {
-                "reset": False,
-                "cursor": str(cursor),
-                "documents": [],
-                "pages": [],
-                "conversations": [],
-                "removed": {"documents": [], "pages": [], "conversations": []},
-            }
-
-        document_ids: list[str] = []
-        page_ids: list[str] = []
-        conversation_ids: list[str] = []
-        shelf_changed = False
-        removed: dict[str, list[str]] = {
-            "documents": [], "pages": [], "conversations": [],
-        }
-        for row in rows:
-            entity = row["entity"]
-            if entity == "shelf":
-                shelf_changed = True
-                continue
-            entity_id = str(row["entity_id"])
-            target = {
-                "document": document_ids,
-                "page": page_ids,
-                "conversation": conversation_ids,
-            }.get(entity)
-            if target is None:
-                continue
-            if row["op"] == "delete":
-                removed[entity + "s"].append(entity_id)
-            else:
-                target.append(entity_id)
-
-        documents = active_payloads(
-            connection, "documents", user, entity_ids=document_ids, include_pages=False
-        )
-        visible_document_ids = {str(item.get("id") or "") for item in documents}
-        removed["documents"].extend(
-            value for value in document_ids if value not in visible_document_ids
-        )
-
-        pages = load_changed_pages(connection, page_ids, user)
-        visible_page_ids = {str(entry["page"].get("id") or "") for entry in pages}
-        removed["pages"].extend(
-            value for value in page_ids if value not in visible_page_ids
-        )
-
-        conversations = active_payloads(
-            connection, "conversations", user, entity_ids=conversation_ids
-        )
-        visible_conversation_ids = {str(item.get("id") or "") for item in conversations}
-        removed["conversations"].extend(
-            value for value in conversation_ids if value not in visible_conversation_ids
-        )
-
+    cursor = change_cursor(connection)
+    if since < 0 or since > cursor:
+        return {"reset": True, "cursor": str(cursor)}
+    rows = connection.execute(
+        """
+        SELECT entity, entity_id, document_id, op, MAX(seq) AS seq
+        FROM change_log
+        WHERE seq > ?
+        GROUP BY entity, entity_id
+        ORDER BY seq ASC
+        """,
+        (since,),
+    ).fetchall()
+    if not rows:
         return {
             "reset": False,
             "cursor": str(cursor),
-            "documents": documents,
-            "pages": pages,
-            "conversations": conversations,
-            "shelf": load_shelf(connection, user) if shelf_changed else None,
-            "removed": {key: sorted(set(values)) for key, values in removed.items()},
+            "documents": [],
+            "pages": [],
+            "conversations": [],
+            "removed": {"documents": [], "pages": [], "conversations": []},
         }
+
+    document_ids: list[str] = []
+    page_ids: list[str] = []
+    conversation_ids: list[str] = []
+    shelf_changed = False
+    removed: dict[str, list[str]] = {
+        "documents": [], "pages": [], "conversations": [],
+    }
+    for row in rows:
+        entity = row["entity"]
+        if entity == "shelf":
+            shelf_changed = True
+            continue
+        entity_id = str(row["entity_id"])
+        target = {
+            "document": document_ids,
+            "page": page_ids,
+            "conversation": conversation_ids,
+        }.get(entity)
+        if target is None:
+            continue
+        if row["op"] == "delete":
+            removed[entity + "s"].append(entity_id)
+        else:
+            target.append(entity_id)
+
+    if len(page_ids) > CHANGES_RESET_PAGE_LIMIT:
+        return {"reset": True, "cursor": str(cursor)}
+
+    documents = active_payloads(
+        connection, "documents", user, entity_ids=document_ids, include_pages=False
+    )
+    visible_document_ids = {str(item.get("id") or "") for item in documents}
+    removed["documents"].extend(
+        value for value in document_ids if value not in visible_document_ids
+    )
+
+    pages = load_changed_pages(connection, page_ids, user)
+    visible_page_ids = {str(entry["page"].get("id") or "") for entry in pages}
+    removed["pages"].extend(
+        value for value in page_ids if value not in visible_page_ids
+    )
+
+    conversations = active_payloads(
+        connection, "conversations", user, entity_ids=conversation_ids
+    )
+    visible_conversation_ids = {str(item.get("id") or "") for item in conversations}
+    removed["conversations"].extend(
+        value for value in conversation_ids if value not in visible_conversation_ids
+    )
+
+    return {
+        "reset": False,
+        "cursor": str(cursor),
+        "documents": documents,
+        "pages": pages,
+        "conversations": conversations,
+        "shelf": load_shelf(connection, user) if shelf_changed else None,
+        "removed": {key: sorted(set(values)) for key, values in removed.items()},
+    }
+
+
+@app.get("/api/changes")
+def changes(since: int = Query(default=0)) -> dict[str, Any]:
+    user = current_user()
+    with database() as connection:
+        return _changes_payload(connection, user, since)
+
+
+@app.get("/api/changes/wait")
+async def wait_changes(
+    request: Request,
+    since: int = Query(default=0),
+    timeout: float = Query(default=CHANGES_WAIT_DEFAULT_SECONDS),
+) -> dict[str, Any]:
+    """长轮询端点：有变化、超时或客户端断开时返回。
+
+    返回体与 /api/changes 相同，客户端收到后立即再发下一次请求。这里是普通 JSON
+    请求（沿用 Bearer Token），不依赖 SSE 的请求头，也不需要额外改 nginx。
+    """
+    user = current_user()
+    deadline = time.monotonic() + max(1.0, min(timeout, CHANGES_WAIT_MAX_SECONDS))
+
+    def read() -> dict[str, Any]:
+        with database() as connection:
+            return _changes_payload(connection, user, since)
+
+    while True:
+        payload = await run_in_threadpool(read)
+        if payload.get("reset") or payload.get("cursor") != str(since):
+            return payload
+        if time.monotonic() >= deadline:
+            return payload
+        if await request.is_disconnected():
+            return payload
+        await asyncio.sleep(CHANGES_WAIT_POLL_SECONDS)
 
 
 @app.get("/api/sync")

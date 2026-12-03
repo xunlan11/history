@@ -30,6 +30,8 @@ const OCR_HEALTH_URL = endpoint("/ocr/health");
 const EMBEDDING_HEALTH_URL = endpoint("/data/api/embedding/health");
 const DATA_BOOTSTRAP_URL = endpoint("/data/api/bootstrap");
 const DATA_CHANGES_URL = endpoint("/data/api/changes");
+// 长轮询：有变化、超时或断开才返回，返回体与 /changes 一致。
+const DATA_CHANGES_WAIT_URL = endpoint("/data/api/changes/wait");
 const DATA_DOCUMENT_PAGES_URL = endpoint("/data/api/documents");
 const DATA_PUSH_URL = endpoint("/data/api/sync/push");
 const DATA_SHELF_URL = endpoint("/data/api/shelf");
@@ -92,6 +94,10 @@ function applyPlatformReloadSignal(force = false) {
     return;
   }
   if (!force && acknowledgedReloadSignal() === signal) {
+    return;
+  }
+  // 有未保存编辑/上传时不能强刷；不确认信号，之后 focus 或版本轮询会再处理。
+  if (typeof versionRefreshBlocked === "function" && versionRefreshBlocked()) {
     return;
   }
   acknowledgeReloadSignal(signal);
@@ -342,7 +348,12 @@ function getDeletedConversationStorageKey() {
   const userId = currentUser?.id;
   return userId ? `${DELETED_CONVERSATION_IDS_STORAGE_KEY_PREFIX}.user-${userId}` : "";
 }
-const SYNC_INTERVAL_MS = 30000;
+// 长轮询：服务端最多挂起 REALTIME_WAIT_SECONDS 秒；连续失败时临时退回普通轮询。
+const REALTIME_WAIT_SECONDS = 20;
+const REALTIME_RETRY_BASE_MS = 2000;
+const REALTIME_RETRY_MAX_MS = 30000;
+const REALTIME_FALLBACK_INTERVAL_MS = 30000;
+const REALTIME_FALLBACK_DURATION_MS = 60000;
 
 // 处理链路：串行 / 并行 / 大串小并（分块）。数据里没有 mode 时按串行解释。
 // 注意：这两个常量与 clampChunkSize 会被 normalizeDocuments() 在脚本加载时（下方
@@ -477,6 +488,11 @@ function normalizePageEntry(page) {
     hasText: page.hasText === true || Boolean(page.ocrText || page.punctuatedText),
     textLength: Number(page.textLength) || 0,
     hasProcessedText: page.hasProcessedText === true || Boolean(page.punctuatedText),
+    // 索引页没有正文；按页懒加载成功后置为 true（完整页默认就是 true）。
+    // 旧版本缓存降级成索引时没有标记，用 hasText 但没有正文来兜底识别。
+    __textLoaded: page.__textLoaded !== undefined
+      ? page.__textLoaded !== false
+      : !(page.hasText === true && !page.ocrText && !page.punctuatedText),
   };
 }
 
@@ -565,9 +581,16 @@ function persist() {
   scheduleServerPush();
 }
 
+// 大文献正文全部驻留内存时可达几十 MB，整库序列化既卡主线程又会超出配额：
+// 页数超过阈值就只缓存索引，正文下次打开文献时按页拉取。
+const DOCUMENT_CACHE_FULL_PAGE_LIMIT = 400;
+
 function persistDocumentsCache() {
+  const totalPages = documents.reduce((total, item) => total + (item.pages?.length || 0), 0);
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(documents));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(totalPages > DOCUMENT_CACHE_FULL_PAGE_LIMIT
+      ? documents.map((item) => ({ ...item, __pagesLoaded: false, pages: item.pages.map(pageIndexOnly) }))
+      : documents));
   } catch (error) {
     // 配额不足时只存索引，正文在下次打开文献时按需重新获取。
     try {
@@ -589,7 +612,8 @@ function pageIndexOnly(page) {
     ...rest
   } = page;
   const text = punctuatedText || ocrText || "";
-  return { ...rest, hasText: Boolean(text), textLength: text.length };
+  // 缓存降级成索引时必须标记正文未加载，否则下次打开会把空正文当成已加载。
+  return { ...rest, hasText: Boolean(text), textLength: text.length, __textLoaded: false };
 }
 
 function loadCachedConversations() {
@@ -620,6 +644,26 @@ function cacheCurrentState() {
   cacheShelfState();
 }
 
+// 服务端增量可能每秒到达多次；大文献整库序列化很贵，合并成一次写缓存，
+// 页面隐藏/关闭前再补一次，避免拖慢主线程。
+let currentStateCacheTimer = 0;
+const CURRENT_STATE_CACHE_DELAY_MS = 5000;
+
+function scheduleCurrentStateCache() {
+  if (currentStateCacheTimer) return;
+  currentStateCacheTimer = window.setTimeout(() => {
+    currentStateCacheTimer = 0;
+    cacheCurrentState();
+  }, CURRENT_STATE_CACHE_DELAY_MS);
+}
+
+window.addEventListener("pagehide", () => {
+  if (!currentStateCacheTimer) return;
+  window.clearTimeout(currentStateCacheTimer);
+  currentStateCacheTimer = 0;
+  cacheCurrentState();
+});
+
 function persistDeletedIdCache() {
   localStorage.setItem(DELETED_DOCUMENT_IDS_STORAGE_KEY, JSON.stringify(Array.from(deletedDocumentIds)));
   const conversationStorageKey = getDeletedConversationStorageKey();
@@ -631,7 +675,13 @@ function applyServerState(payload) {
     throw new Error(`Data schema mismatch: expected ${DATA_SCHEMA_VERSION}, received ${payload.schemaVersion}`);
   }
 
+  // 全量状态也会替换文档对象，页内容版本必须接着旧对象递增：
+  // 派生缓存用这个版本号作键，版本回退会命中过期结果。
+  const previousPageRevisions = new Map(documents.map((item) => [item.id, Number(item.__pagesRevision) || 0]));
   const nextDocuments = normalizeDocuments(payload.documents || []);
+  for (const item of nextDocuments) {
+    item.__pagesRevision = (previousPageRevisions.get(item.id) || 0) + 1;
+  }
   const nextConversations = normalizeConversations(payload.conversations || []);
 
   documents = nextDocuments;
@@ -660,11 +710,74 @@ function applyServerState(payload) {
   cacheCurrentState();
 }
 
+// 卡片签名：只包含 createBookCard 会画出来的字段，不含处理进度文字。
+function documentCardSignature(item) {
+  return JSON.stringify([
+    getDocumentDisplayTitle(item),
+    item?.author || "",
+    item?.year || "",
+    item?.publisher || "",
+    item?.tags || "",
+    item?.pages?.length || 0,
+    normalizeCoverVariant(item?.coverVariant, 0),
+    item?.coverImageUrl || "",
+    String(item?.coverImageDataUrl || "").length,
+    canEditDocument(item),
+    item?.visibility || "private",
+    item?.ownerId ?? null,
+  ]);
+}
+
+// 进度签名：处理任务与登记状态决定卡片上的进度文字。
+function documentStatusSignature(item) {
+  return JSON.stringify([item?.status || "", item?.registration || null, item?.processingTask || null]);
+}
+
+function createServerDelta() {
+  return {
+    changed: false,
+    shelf: false,
+    documents: new Map(),
+    documentsAdded: new Set(),
+    documentsRemoved: new Set(),
+    pages: new Map(),
+    conversations: new Set(),
+    conversationsAdded: new Set(),
+    conversationsRemoved: new Set(),
+    selectionChanged: false,
+  };
+}
+
+function markDocumentDelta(delta, documentId) {
+  let entry = delta.documents.get(documentId);
+  if (!entry) {
+    entry = { card: false, status: false };
+    delta.documents.set(documentId, entry);
+  }
+  return entry;
+}
+
+function markPageDelta(delta, documentId, pageId) {
+  let ids = delta.pages.get(documentId);
+  if (!ids) {
+    ids = new Set();
+    delta.pages.set(documentId, ids);
+  }
+  if (pageId) ids.add(pageId);
+}
+
 // 增量合并：按 id 替换变化的文档元数据与页，不动未变化的页正文。
+// 返回的 delta 描述界面哪些部分真的需要刷新，用于只更新变化处，而不是整页重绘。
 function applyServerChanges(payload) {
-  const documentsById = new Map(documents.map((item) => [item.id, item]));
+  const documentsById = new Map();
+  const documentIndexById = new Map();
+  documents.forEach((item, index) => {
+    documentsById.set(item.id, item);
+    documentIndexById.set(item.id, index);
+  });
   const pagePositions = new Map();
-  let changed = false;
+  const delta = createServerDelta();
+  const previousSelection = [selectedDocumentId, selectedPageId, selectedConversationId];
 
   // 同一次增量里可能带上千个页，位置表只在首次用到时建一次，避免逐页重扫整本文献。
   function positionsFor(document) {
@@ -678,23 +791,34 @@ function applyServerChanges(payload) {
 
   for (const raw of payload.documents || []) {
     if (!raw?.id) continue;
-    const meta = normalizeDocumentMeta(raw, documents.length);
-    const existing = documentsById.get(meta.id);
+    const existing = documentsById.get(String(raw.id));
+    // 已有文献沿用它在列表里的序号：coverVariant 的缺省值由序号决定，
+    // 用 documents.length 兜底会让每次增量把没有封面变体的旧文献误判成换封面。
+    const existingIndex = documentIndexById.get(String(raw.id));
+    const meta = normalizeDocumentMeta(raw, existingIndex === undefined ? documents.length : existingIndex);
     if (existing) {
       const pages = existing.pages;
       const pagesLoaded = existing.__pagesLoaded;
+      const beforeCard = documentCardSignature(existing);
+      const beforeStatus = documentStatusSignature(existing);
       Object.assign(existing, meta, { pages, __pagesLoaded: pagesLoaded });
       existing.status = summarizeDocumentStatus(existing);
+      const entry = markDocumentDelta(delta, meta.id);
+      if (documentCardSignature(existing) !== beforeCard) entry.card = true;
+      else if (documentStatusSignature(existing) !== beforeStatus) entry.status = true;
     } else {
       const created = { ...meta, pages: [] };
       created.status = summarizeDocumentStatus(created);
       documents.push(created);
       documentsById.set(created.id, created);
+      delta.documentsAdded.add(created.id);
+      markDocumentDelta(delta, created.id).card = true;
     }
-    changed = true;
+    delta.changed = true;
   }
 
   const pagesChanged = new Set();
+  const pagesInserted = new Set();
   for (const entry of payload.pages || []) {
     const documentId = String(entry?.documentId || "");
     const target = documentsById.get(documentId);
@@ -705,16 +829,21 @@ function applyServerChanges(payload) {
     if (index === undefined) {
       positions.set(page.id, target.pages.length);
       target.pages.push(page);
+      pagesInserted.add(target);
     } else {
       target.pages[index] = page;
     }
     pagesChanged.add(target);
-    changed = true;
+    markPageDelta(delta, target.id, page.id);
+    delta.changed = true;
   }
-  // 批量更新的页统一排序并只算一次状态，避免每页都重排整本、重扫全部页。
+  // 批量更新的页统一只算一次状态。只有真的插入新页时才重排：
+  // 大文献页数很多，逐次排序会拖慢主线程，而内容更新不会改变页序。
   for (const target of pagesChanged) {
-    target.pages.sort((a, b) => a.pageNumber - b.pageNumber);
+    if (pagesInserted.has(target)) target.pages.sort((a, b) => a.pageNumber - b.pageNumber);
     target.status = summarizeDocumentStatus(target);
+    // 页内容版本：目录/图表/检索用它判断是否需要重算，避免逐页扫描或比对正文。
+    target.__pagesRevision = (Number(target.__pagesRevision) || 0) + 1;
   }
 
   for (const id of payload.removed?.documents || []) {
@@ -722,7 +851,9 @@ function applyServerChanges(payload) {
     if (index >= 0) {
       documents.splice(index, 1);
       documentsById.delete(id);
-      changed = true;
+      delta.documentsRemoved.add(id);
+      delta.documents.delete(id);
+      delta.changed = true;
     }
   }
 
@@ -731,9 +862,13 @@ function applyServerChanges(payload) {
     for (const document of documents) {
       const kept = document.pages.filter((page) => !removedPages.has(page.id));
       if (kept.length === document.pages.length) continue;
+      for (const page of document.pages) {
+        if (removedPages.has(page.id)) markPageDelta(delta, document.id, page.id);
+      }
       document.pages = kept;
       document.status = summarizeDocumentStatus(document);
-      changed = true;
+      document.__pagesRevision = (Number(document.__pagesRevision) || 0) + 1;
+      delta.changed = true;
     }
   }
 
@@ -742,24 +877,39 @@ function applyServerChanges(payload) {
     if (!raw?.id) continue;
     const normalized = normalizeConversations([raw])[0];
     if (!normalized) continue;
-    if (conversationsById.has(normalized.id)) {
-      Object.assign(conversationsById.get(normalized.id), normalized);
+    const existing = conversationsById.get(normalized.id);
+    if (existing) {
+      const before = JSON.stringify(existing);
+      Object.assign(existing, normalized);
+      if (JSON.stringify(existing) !== before) {
+        delta.conversations.add(normalized.id);
+        delta.changed = true;
+      }
     } else {
       conversations.push(normalized);
       conversationsById.set(normalized.id, normalized);
+      delta.conversationsAdded.add(normalized.id);
+      delta.changed = true;
     }
-    changed = true;
   }
   for (const id of payload.removed?.conversations || []) {
     const index = conversations.findIndex((item) => item.id === id);
     if (index >= 0) {
       conversations.splice(index, 1);
       conversationsById.delete(id);
-      changed = true;
+      delta.conversationsRemoved.add(id);
+      delta.changed = true;
     }
   }
 
-  if (payload.shelf && !isShelfDirty()) applyShelfState(payload.shelf);
+  if (payload.shelf && !isShelfDirty()) {
+    const beforeShelf = JSON.stringify(getShelfState());
+    applyShelfState(payload.shelf);
+    if (JSON.stringify(getShelfState()) !== beforeShelf) {
+      delta.shelf = true;
+      delta.changed = true;
+    }
+  }
 
   selectedDocumentId = documents.some((item) => item.id === selectedDocumentId)
     ? selectedDocumentId
@@ -772,10 +922,336 @@ function applyServerChanges(payload) {
     ? selectedConversationId
     : conversations[0]?.id || null;
 
+  delta.selectionChanged = previousSelection[0] !== selectedDocumentId ||
+    previousSelection[1] !== selectedPageId ||
+    previousSelection[2] !== selectedConversationId;
+
   syncChangeCursor = String(payload.cursor || syncChangeCursor);
   localStorage.setItem(CHANGE_CURSOR_STORAGE_KEY, syncChangeCursor);
-  if (changed) cacheCurrentState();
-  return changed;
+  if (delta.changed) scheduleCurrentStateCache();
+  return delta;
+}
+
+// —— 增量到达后的界面刷新 ——
+// 原则：只刷新真正变化的部分；用户正在拖拽、编辑、输入法组合、选中文字或按着鼠标时，
+// 先把变更攒起来，等操作结束再补，避免重绘打断正在进行的操作。
+let pendingServerDelta = null;
+let pendingServerDeltaTimer = 0;
+// 后台请求要求整体重绘（重建快照/游标重置/断线恢复）时挂在这里；
+// 用户正在操作就先等，操作结束再补。
+let pendingFullRender = false;
+let compositionDepth = 0;
+let pointerDownDepth = 0;
+
+// 会被后台重绘替换的交互区域：焦点或选区落在其中时都不能动 DOM。
+const INTERACTIVE_REGIONS =
+  "[data-shelf-stage], .conversation-list, .message-scroll, .smart-actions, " +
+  "#reference-document-chips, #conversation-attachment-chips, " +
+  ".reader-text, .reader-notes, .reader-original-preview, .reader-sidebar, .reader-page-jump";
+
+document.addEventListener("compositionstart", () => { compositionDepth += 1; });
+document.addEventListener("compositionend", () => {
+  compositionDepth = Math.max(0, compositionDepth - 1);
+  flushPendingServerDelta();
+});
+document.addEventListener("pointerdown", () => { pointerDownDepth += 1; }, true);
+document.addEventListener("pointerup", () => {
+  pointerDownDepth = Math.max(0, pointerDownDepth - 1);
+  flushPendingServerDelta();
+}, true);
+document.addEventListener("pointercancel", () => {
+  pointerDownDepth = 0;
+  flushPendingServerDelta();
+}, true);
+window.addEventListener("blur", () => { pointerDownDepth = 0; });
+document.addEventListener("selectionchange", () => {
+  if (pendingServerDelta || pendingFullRender) window.setTimeout(flushPendingServerDelta, 0);
+});
+
+function mergeServerDelta(target, source) {
+  target.changed = target.changed || source.changed;
+  target.shelf = target.shelf || source.shelf;
+  target.selectionChanged = target.selectionChanged || source.selectionChanged;
+  source.documentsAdded.forEach((id) => target.documentsAdded.add(id));
+  source.documentsRemoved.forEach((id) => target.documentsRemoved.add(id));
+  source.conversations.forEach((id) => target.conversations.add(id));
+  source.conversationsAdded.forEach((id) => target.conversationsAdded.add(id));
+  source.conversationsRemoved.forEach((id) => target.conversationsRemoved.add(id));
+  source.documents.forEach((entry, id) => {
+    const current = markDocumentDelta(target, id);
+    current.card = current.card || entry.card;
+    current.status = current.status || entry.status;
+  });
+  source.pages.forEach((ids, documentId) => {
+    ids.forEach((pageId) => markPageDelta(target, documentId, pageId));
+  });
+  return target;
+}
+
+function pendingServerDeltaIsEmpty(delta) {
+  if (!delta) return true;
+  // 只有数据变了、但界面上没有任何可见部分需要更新时（例如仅正文/备注变化），不必刷新。
+  return !delta.shelf && !delta.selectionChanged &&
+    !delta.documents.size && !delta.documentsAdded.size && !delta.documentsRemoved.size &&
+    !delta.pages.size && !delta.conversations.size && !delta.conversationsAdded.size &&
+    !delta.conversationsRemoved.size;
+}
+
+function selectionWithin(selector) {
+  const selection = window.getSelection?.();
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
+  const node = selection.anchorNode;
+  const element = node?.nodeType === 1 ? node : node?.parentElement;
+  return Boolean(element?.closest?.(selector));
+}
+
+function focusWithin(selector) {
+  const active = document.activeElement;
+  return Boolean(active && active !== document.body && active.closest?.(selector));
+}
+
+function hasActiveEditor() {
+  if (typeof readerEditing !== "undefined" && readerEditing) return true;
+  if (typeof readerDetailEditing !== "undefined" && readerDetailEditing) return true;
+  if (typeof chatTitleEditingId !== "undefined" && chatTitleEditingId) return true;
+  if (typeof conversationPromptEditor !== "undefined" && conversationPromptEditor) return true;
+  if (typeof conversationShareEditingId !== "undefined" && conversationShareEditingId) return true;
+  if (typeof documentDragState !== "undefined" && documentDragState) return true;
+  return false;
+}
+
+// 用户此刻是否正在操作页面；任何后台重绘都必须等它结束。
+function isUserInteractionActive() {
+  if (pointerDownDepth > 0 || compositionDepth > 0) return true;
+  if (document.querySelector("dialog[open]")) return true;
+  if (hasActiveEditor()) return true;
+  return focusWithin(INTERACTIVE_REGIONS) || selectionWithin(INTERACTIVE_REGIONS);
+}
+
+function startPendingServerDeltaTimer() {
+  if (pendingServerDeltaTimer) return;
+  pendingServerDeltaTimer = window.setInterval(flushPendingServerDelta, 400);
+}
+
+function stopPendingServerDeltaTimer() {
+  if (!pendingServerDeltaTimer) return;
+  window.clearInterval(pendingServerDeltaTimer);
+  pendingServerDeltaTimer = 0;
+}
+
+// 后台请求要求整体重绘时走这里：用户正在操作就先挂起，操作结束再补。
+function renderAllWhenIdle() {
+  if (typeof renderAll !== "function") return;
+  if (isUserInteractionActive()) {
+    pendingFullRender = true;
+    startPendingServerDeltaTimer();
+    return;
+  }
+  renderAll();
+}
+
+// 重绘前后保留所有滚动容器的位置，避免重建时被浏览器夹回顶部。
+function preserveScrollPositions(nodes, render) {
+  const positions = nodes
+    .filter(Boolean)
+    .map((node) => ({ node, top: node.scrollTop, left: node.scrollLeft }));
+  render();
+  for (const entry of positions) {
+    entry.node.scrollTop = entry.top;
+    entry.node.scrollLeft = entry.left;
+  }
+}
+
+// 某个区域此刻是否正在被操作：按着鼠标、输入法组合、拖拽、编辑或选中该区域里的文字。
+function regionIsBusy(region) {
+  if (pointerDownDepth > 0 || compositionDepth > 0) return true;
+  // 任何模态弹窗打开时，先不重绘背后的页面。
+  if (document.querySelector("dialog[open]")) return true;
+  if (region === "shelf") {
+    if (typeof documentDragState !== "undefined" && documentDragState) return true;
+    return selectionWithin("[data-shelf-stage]");
+  }
+  if (region === "conversationList") {
+    return focusWithin(".conversation-list") || selectionWithin(".conversation-list");
+  }
+  if (region === "feed") {
+    if (typeof chatTitleEditingId !== "undefined" && chatTitleEditingId) return true;
+    if (typeof conversationPromptEditor !== "undefined" && conversationPromptEditor) return true;
+    if (typeof conversationShareEditingId !== "undefined" && conversationShareEditingId) return true;
+    return focusWithin(".message-scroll, .smart-actions, #reference-document-chips, #conversation-attachment-chips") ||
+      selectionWithin(".message-scroll");
+  }
+  if (region === "reader") {
+    if (typeof readerEditing !== "undefined" && readerEditing) return true;
+    if (typeof readerDetailEditing !== "undefined" && readerDetailEditing) return true;
+    const selector = ".reader-text, .reader-notes, .reader-original-preview, .reader-sidebar, .reader-page-jump";
+    return focusWithin(selector) || selectionWithin(selector);
+  }
+  return false;
+}
+
+function requeueServerDelta(delta) {
+  if (pendingServerDeltaIsEmpty(delta)) return;
+  pendingServerDelta = mergeServerDelta(pendingServerDelta || createServerDelta(), delta);
+  startPendingServerDeltaTimer();
+}
+
+function requeueDocumentParts(delta, { includeShelf = false } = {}) {
+  const next = createServerDelta();
+  if (includeShelf) next.shelf = delta.shelf;
+  delta.documents.forEach((entry, id) => {
+    const target = markDocumentDelta(next, id);
+    target.card = entry.card;
+    target.status = entry.status;
+  });
+  delta.documentsAdded.forEach((id) => next.documentsAdded.add(id));
+  delta.documentsRemoved.forEach((id) => next.documentsRemoved.add(id));
+  requeueServerDelta(next);
+}
+
+function requeueConversationParts(delta) {
+  const next = createServerDelta();
+  delta.conversations.forEach((id) => next.conversations.add(id));
+  delta.conversationsAdded.forEach((id) => next.conversationsAdded.add(id));
+  delta.conversationsRemoved.forEach((id) => next.conversationsRemoved.add(id));
+  requeueServerDelta(next);
+}
+
+function requeuePageParts(delta) {
+  const next = createServerDelta();
+  delta.pages.forEach((ids, documentId) => ids.forEach((pageId) => markPageDelta(next, documentId, pageId)));
+  delta.documents.forEach((entry, id) => {
+    if (entry.card) markDocumentDelta(next, id).card = true;
+  });
+  delta.documentsRemoved.forEach((id) => next.documentsRemoved.add(id));
+  requeueServerDelta(next);
+}
+
+function refreshAfterServerChanges(delta) {
+  if (pendingServerDeltaIsEmpty(delta)) return;
+  requeueServerDelta(delta);
+  flushPendingServerDelta();
+}
+
+function flushPendingServerDelta() {
+  if (!pendingServerDelta && !pendingFullRender) {
+    stopPendingServerDeltaTimer();
+    return;
+  }
+  // 整体重绘优先级最高：它本来就会覆盖所有增量。
+  if (pendingFullRender) {
+    if (isUserInteractionActive()) {
+      startPendingServerDeltaTimer();
+      return;
+    }
+    pendingFullRender = false;
+    pendingServerDelta = null;
+    renderAll();
+    if (typeof renderSmartModeButtons === "function") renderSmartModeButtons();
+    stopPendingServerDeltaTimer();
+    return;
+  }
+  const delta = pendingServerDelta;
+  pendingServerDelta = null;
+  applyServerRefresh(delta);
+  if (!pendingServerDelta && !pendingFullRender) stopPendingServerDeltaTimer();
+}
+
+function applyServerRefresh(delta) {
+  const pageName = document.body?.dataset?.page || "";
+  const selected = typeof getSelectedDocument === "function" ? getSelectedDocument() : null;
+  const activeId = typeof selectedConversationId === "string" ? selectedConversationId : "";
+
+  // 选中项被服务端调整（例如文献被删除）时状态牵连较多；等用户手头操作结束再整体重绘。
+  if (delta.selectionChanged) {
+    if (isUserInteractionActive()) {
+      requeueServerDelta(delta);
+      return;
+    }
+    if (typeof renderAll === "function") {
+      renderAll();
+      if (typeof renderSmartModeButtons === "function") renderSmartModeButtons();
+    }
+    return;
+  }
+
+  const cardChanged = [...delta.documents.values()].some((entry) => entry.card);
+  const shelfStructureChanged = delta.shelf || delta.documentsAdded.size || delta.documentsRemoved.size;
+  const shelfNeedsRebuild = shelfStructureChanged ||
+    (cardChanged && typeof shelfSearchActive === "function" && shelfSearchActive());
+  const hasDocumentUpdates = delta.documents.size || shelfStructureChanged;
+
+  if (hasDocumentUpdates) {
+    if (shelfNeedsRebuild) {
+      if (regionIsBusy("shelf") || focusWithin("[data-shelf-stage]")) {
+        requeueDocumentParts(delta, { includeShelf: true });
+      } else if (typeof renderDocumentList === "function") {
+        renderDocumentList();
+      }
+    } else if (regionIsBusy("shelf")) {
+      // 进度/可见字段都能原地更新，但按着鼠标或选中卡片文字时先等一下，避免打断操作。
+      requeueDocumentParts(delta);
+    } else {
+      for (const [documentId, entry] of delta.documents) {
+        if (entry.card && typeof refreshDocumentCardNode === "function") {
+          refreshDocumentCardNode(documentId);
+        } else if (entry.status && typeof refreshDocumentCardStatusIndicators === "function") {
+          refreshDocumentCardStatusIndicators(documentId);
+        }
+      }
+    }
+  }
+
+  const conversationStructureChanged = delta.conversations.size ||
+    delta.conversationsAdded.size || delta.conversationsRemoved.size;
+  if (conversationStructureChanged) {
+    if (regionIsBusy("conversationList")) requeueConversationParts(delta);
+    else if (typeof renderConversationList === "function") renderConversationList();
+  }
+
+  const activeChanged = Boolean(activeId) && (
+    delta.conversations.has(activeId) ||
+    delta.conversationsAdded.has(activeId) ||
+    delta.conversationsRemoved.has(activeId)
+  );
+  if (activeChanged) {
+    if (regionIsBusy("feed")) {
+      const next = createServerDelta();
+      next.conversations.add(activeId);
+      requeueServerDelta(next);
+    } else {
+      if (typeof renderActiveConversation === "function") renderActiveConversation();
+      if (typeof renderReferenceDocuments === "function") renderReferenceDocuments();
+      if (typeof renderConversationAttachments === "function") renderConversationAttachments();
+      if (typeof renderSmartModeButtons === "function") renderSmartModeButtons();
+    }
+  }
+
+  const editingReader = typeof readerEditing !== "undefined" && readerEditing;
+  if (selected && pageName === "reader") {
+    const cardEntry = delta.documents.get(selected.id);
+    const changedPages = delta.pages.get(selected.id);
+    const visiblePageChanged = Boolean(changedPages && selectedPageId && changedPages.has(selectedPageId));
+    if (visiblePageChanged || cardEntry?.card || delta.documentsRemoved.has(selected.id)) {
+      if (editingReader || regionIsBusy("reader")) {
+        // 编辑中不能替换正文；等编辑结束（计时器会继续重试）再刷新。
+        requeuePageParts(delta);
+      } else {
+        // 原地更新正文，保留阅读位置：正文容器自身就是滚动容器。
+        preserveScrollPositions(
+          [
+            document.querySelector("#reader-text"),
+            document.querySelector("#reader-original-preview"),
+            document.querySelector("#reader-notes"),
+          ],
+          () => {
+            if (typeof renderReader === "function") renderReader();
+            if (typeof renderReaderSidebar === "function") renderReaderSidebar();
+          },
+        );
+      }
+    }
+  }
 }
 
 const documentPagesLoading = new Map();
@@ -787,11 +1263,14 @@ function mergeDocumentUpdate(previous, incoming) {
   if (!incoming.pages || !incoming.pages.length) {
     return { ...previous, ...incoming, pages: previous.pages, __pagesLoaded: previous.__pagesLoaded };
   }
-  const keepText = previous.__pagesLoaded !== false;
+  // 索引模式的响应不带正文：本地已经加载过正文的页要保留正文，只更新状态字段；
+  // 否则处理轮询每次都会把阅读中的这一页打回「未加载」，然后反复重新拉取。
+  const previousLoaded = previous.__pagesLoaded !== false;
   const localPages = new Map((previous.pages || []).map((page) => [page.id, page]));
   const pages = (incoming.pages || []).map((page) => {
     const local = localPages.get(page.id);
-    if (!local || !keepText) return page;
+    if (!local) return page;
+    if (!previousLoaded && local.__textLoaded === false) return page;
     return {
       ...local,
       ...page,
@@ -808,6 +1287,7 @@ function mergeDocumentUpdate(previous, incoming) {
       readerIndexUpdatedAt: page.readerIndexUpdatedAt || local.readerIndexUpdatedAt,
       hasText: page.hasText || local.hasText,
       hasProcessedText: page.hasProcessedText || local.hasProcessedText,
+      __textLoaded: local.__textLoaded !== false || page.__textLoaded !== false,
     };
   });
   return { ...previous, ...incoming, pages, __pagesLoaded: previous.__pagesLoaded };
@@ -815,6 +1295,57 @@ function mergeDocumentUpdate(previous, incoming) {
 
 function documentPagesReady(document) {
   return !document || document.__pagesLoaded !== false;
+}
+
+// 单页正文是否已经加载。索引模式下所有页默认未加载，阅读器按页拉取。
+function pageTextLoaded(page) {
+  return Boolean(page) && page.__textLoaded !== false;
+}
+
+// 页数组正常已经按页码有序；只有发现乱序时才复制排序，避免大文献每次渲染都 O(P log P)。
+function sortedDocumentPages(item) {
+  const pages = item?.pages || [];
+  for (let index = 1; index < pages.length; index += 1) {
+    if (Number(pages[index - 1].pageNumber) > Number(pages[index].pageNumber)) {
+      return pages.slice().sort((a, b) => a.pageNumber - b.pageNumber);
+    }
+  }
+  return pages;
+}
+
+const pageTextRequests = new Map();
+
+// 拉取单页正文（含资源地址）并写回当前文献对象；同一页并发请求会复用同一个 Promise。
+async function ensurePageText(item, page) {
+  if (!item?.id || !page?.id) return null;
+  if (pageTextLoaded(page)) return page;
+  const documentId = item.id;
+  const pageId = page.id;
+  const key = `${documentId}\u0000${pageId}`;
+  if (pageTextRequests.has(key)) return pageTextRequests.get(key);
+  const promise = fetch(
+    `${DATA_DOCUMENT_PAGES_URL}/${encodeURIComponent(documentId)}/pages/${encodeURIComponent(pageId)}`,
+    { cache: "no-store" },
+  )
+    .then((response) => (response.ok ? response.json() : null))
+    .then((payload) => {
+      const live = getLiveDocument(documentId);
+      const livePage = live?.pages.find((entry) => entry.id === pageId);
+      if (!livePage || !payload?.page?.id) return null;
+      // 请求期间可能已有更新的增量写入这页；本地有正文时保留本地，避免用旧响应覆盖。
+      if (livePage.__textLoaded !== false || getPagePrimaryText(livePage)) {
+        livePage.__textLoaded = true;
+        return livePage;
+      }
+      Object.assign(livePage, normalizePageEntry(payload.page), { __textLoaded: true });
+      return livePage;
+    })
+    .catch(() => null)
+    .finally(() => {
+      pageTextRequests.delete(key);
+    });
+  pageTextRequests.set(key, promise);
+  return promise;
 }
 
 // 首屏只下发页索引；打开文献时拉整本页正文（含图表数据）。
@@ -827,6 +1358,7 @@ async function ensureDocumentPages(documentId) {
     return documentPagesLoading.get(documentId);
   }
 
+  const beforePageIds = new Set((document.pages || []).map((page) => page.id));
   const promise = fetch(`${DATA_DOCUMENT_PAGES_URL}/${encodeURIComponent(documentId)}/pages`)
     .then((response) => {
       if (!response.ok) {
@@ -839,14 +1371,35 @@ async function ensureDocumentPages(documentId) {
       if (!target || !Array.isArray(payload?.pages)) {
         return false;
       }
-      const pages = payload.pages
+      const incoming = payload.pages
         .filter((page) => page?.id)
         .map(normalizePageEntry)
         .sort((a, b) => a.pageNumber - b.pageNumber);
-      if (pages.length) {
-        target.pages = pages;
+      if (incoming.length) {
+        // 请求期间可能有增量把某些页更新/删除了：保留本地较新的页，避免被旧快照覆盖。
+        const currentPages = target.pages || [];
+        const localById = new Map(currentPages.map((page) => [page.id, page]));
+        const currentIds = new Set(currentPages.map((page) => page.id));
+        const removedDuringFetch = new Set(
+          Array.from(beforePageIds).filter((pageId) => !currentIds.has(pageId)),
+        );
+        const incomingIds = new Set(incoming.map((page) => page.id));
+        const merged = incoming
+          .filter((page) => !removedDuringFetch.has(page.id))
+          .map((page) => {
+            const local = localById.get(page.id);
+            const localRevision = Number(local?.processingRevision || 0);
+            const incomingRevision = Number(page.processingRevision || 0);
+            if (local && localRevision > incomingRevision) return local;
+            return { ...page, __textLoaded: true };
+          });
+        for (const local of localById.values()) {
+          if (!incomingIds.has(local.id)) merged.push(local);
+        }
+        target.pages = merged.sort((a, b) => a.pageNumber - b.pageNumber);
       }
       target.__pagesLoaded = true;
+      target.__pagesRevision = (Number(target.__pagesRevision) || 0) + 1;
       target.status = summarizeDocumentStatus(target);
       cacheCurrentState();
       return true;
@@ -1165,24 +1718,31 @@ async function flushPendingSync() {
   return pushed;
 }
 
-async function syncFromServer(options = {}) {
+function sleepMs(ms) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+// 拉一次增量：wait=true 时由服务端挂起，最多 REALTIME_WAIT_SECONDS 秒，有变化立即返回。
+async function pullServerChanges({ wait = false } = {}) {
   // 书架脏时照常拉取文献/对话，只是 applyServerState / applyServerChanges 会跳过服务端书架。
   if (!syncReady || syncDirty || syncPullInFlight) {
-    return false;
+    return { ok: false, skipped: true };
   }
 
   // 没有增量游标时退回整库加载：首次、存储被清空、或后端尚未提供增量接口。
   if (!syncChangeCursor) {
     const restored = await initializeServerData();
-    if (restored && options.render) {
-      renderAll();
+    if (restored) {
+      renderAllWhenIdle();
       renderSmartModeButtons();
     }
-    return restored;
+    return { ok: restored };
   }
 
   const requestedRevision = syncRevision;
-  const url = `${DATA_CHANGES_URL}?since=${encodeURIComponent(syncChangeCursor || "0")}`;
+  const url = wait
+    ? `${DATA_CHANGES_WAIT_URL}?since=${encodeURIComponent(syncChangeCursor)}&timeout=${REALTIME_WAIT_SECONDS}`
+    : `${DATA_CHANGES_URL}?since=${encodeURIComponent(syncChangeCursor)}`;
   syncPullInFlight = fetch(url, { headers: { "X-Pages-Mode": "index" } })
     .then(async (response) => {
       if (!response.ok) {
@@ -1190,24 +1750,21 @@ async function syncFromServer(options = {}) {
       }
 
       const payload = await response.json();
-      if (syncDirty || syncRevision !== requestedRevision) return false;
+      if (syncDirty || syncRevision !== requestedRevision) return { ok: true, deferred: true };
       if (payload.reset) {
         const restored = await initializeServerData();
-        if (restored && options.render) {
-          renderAll();
+        if (restored) {
+          renderAllWhenIdle();
           renderSmartModeButtons();
         }
-        return restored;
+        return { ok: restored, reset: true };
       }
 
-      const changed = applyServerChanges(payload);
-      if (options.render && changed) {
-        renderAll();
-        renderSmartModeButtons();
-      }
-      return changed;
+      const delta = applyServerChanges(payload);
+      refreshAfterServerChanges(delta);
+      return { ok: true, changed: delta.changed };
     })
-    .catch(() => false)
+    .catch(() => ({ ok: false }))
     .finally(() => {
       syncPullInFlight = null;
     });
@@ -1215,31 +1772,73 @@ async function syncFromServer(options = {}) {
   return syncPullInFlight;
 }
 
+let realtimeSyncStarted = false;
+
 function startPeriodicSync() {
-  const syncTick = async () => {
-    if (!syncReady) {
-      const connected = await initializeServerData();
-      if (connected) {
-        renderAll();
-        renderSmartModeButtons();
-      }
-      return;
-    }
+  if (realtimeSyncStarted) return;
+  realtimeSyncStarted = true;
+  realtimeSyncLoop();
 
-    // 之前没推上去的书架改动在这里补推，不必等用户下一次操作。
-    if (isShelfDirty()) {
-      await pushShelfState();
-    }
-    syncFromServer({ render: true });
+  // 切回页面时立即补一次同步，不必等长轮询的下一轮超时。
+  const kick = () => {
+    if (!document.hidden) pullServerChanges({ wait: false });
   };
-
-  window.setInterval(() => {
-    syncTick();
-  }, SYNC_INTERVAL_MS);
-
-  window.addEventListener("focus", () => {
-    syncTick();
+  window.addEventListener("focus", kick);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) kick();
   });
+}
+
+async function realtimeSyncLoop() {
+  let failures = 0;
+  let fallbackUntil = 0;
+
+  while (realtimeSyncStarted) {
+    try {
+      if (!syncReady) {
+        const connected = await initializeServerData();
+        if (connected) {
+          renderAllWhenIdle();
+          renderSmartModeButtons();
+        }
+        await sleepMs(3000);
+        continue;
+      }
+
+      // 之前没推上去的改动在这里补推，不必等用户下一次操作。
+      if (syncDirty || isShelfDirty()) {
+        await flushPendingSync();
+        if (isShelfDirty()) await pushShelfState();
+        await sleepMs(1500);
+        continue;
+      }
+
+      // 长轮询连续失败时暂时退回普通轮询，避免服务端缺少该端点时反复重试。
+      const wait = Date.now() >= fallbackUntil;
+      const result = await pullServerChanges({ wait });
+      if (result.skipped) {
+        await sleepMs(500);
+        continue;
+      }
+      if (result.ok) {
+        failures = 0;
+        if (!wait) await sleepMs(REALTIME_FALLBACK_INTERVAL_MS);
+        continue;
+      }
+
+      failures += 1;
+      if (failures >= 3) {
+        failures = 0;
+        fallbackUntil = Date.now() + REALTIME_FALLBACK_DURATION_MS;
+        await sleepMs(REALTIME_FALLBACK_INTERVAL_MS);
+        continue;
+      }
+      await sleepMs(Math.min(REALTIME_RETRY_MAX_MS, REALTIME_RETRY_BASE_MS * 2 ** (failures - 1)));
+    } catch (error) {
+      // 单次异常不应让同步循环退出。
+      await sleepMs(5000);
+    }
+  }
 }
 
 function getSelectedConversation() {

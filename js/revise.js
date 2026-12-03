@@ -185,7 +185,8 @@ async function reprocessDocument() {
       startProcessingPolling(current);
       renderAll();
       revealProcessingProgress();
-      refreshProcessingDocument(current, { silent: true }).finally(() => renderAll());
+      // 后续轮询只做增量刷新，避免任务状态晚到刷掉正在编辑的正文。
+      refreshProcessingDocument(current, { silent: true });
     }
   } catch (error) {
     showUploadToast(error.message);

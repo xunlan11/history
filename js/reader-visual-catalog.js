@@ -3,13 +3,13 @@ const readerVisualCatalogCache = new Map();
 const readerVisualCatalogState = {
   documentId: null, snapshot: "", loading: false, error: "", catalog: null,
   revision: 0, navigationRevision: 0, button: null, panel: null, bound: false,
+  refreshTimer: 0, debounceSnapshot: "",
 };
 
 function readerVisualCatalogSnapshot(item) {
+  // 图表目录按页内容与图表版本生成；正文懒加载不参与判断。
   return JSON.stringify([typeof currentUser === "undefined" ? "" : currentUser?.id, item?.id,
-    item?.processingRevision, item?.catalogRevision, item?.updatedAt,
-    (item?.pages || []).map((page) => [page.id, page.processingRevision, page.imageHash,
-      page.readerContentRevision, page.readerContentUpdatedAt, page.updatedAt, page.visualsExtracted, page.visuals])]);
+    Number(item?.__pagesRevision) || 0, item?.catalogRevision]);
 }
 
 function readerVisualCatalogNode(tag, className, text) {
@@ -57,6 +57,8 @@ function renderReaderVisualCatalog() {
   const focused = document.activeElement;
   const focusedRow = focused?.closest?.("[data-catalog-page-id]");
   const restoreRow = focusedRow && panel.contains(focusedRow) ? { ...focusedRow.dataset } : null;
+  // 列表每次重绘都会重建，滚动位置要接着上一次，翻页时图表目录不能跳回顶部。
+  const listScrollTop = panel.querySelector(".reader-visual-catalog-items")?.scrollTop || 0;
   panel.setAttribute("aria-busy", String(state.loading));
   panel.replaceChildren();
   const heading = readerVisualCatalogNode("div", "section-heading reader-visual-catalog-heading");
@@ -112,6 +114,7 @@ function renderReaderVisualCatalog() {
     li.append(button); list.append(li);
   }
   panel.append(list);
+  list.scrollTop = listScrollTop;
   if (restoreRow) {
     const restored = Array.from(list.querySelectorAll("[data-catalog-page-id]")).find((row) =>
       row.dataset.catalogPageId === restoreRow.catalogPageId && row.dataset.catalogVisualId === restoreRow.catalogVisualId);
@@ -128,17 +131,42 @@ function isReaderVisualCatalogValid(catalog, item) {
       ["figure", "chart", "table", "caption"].includes(entry.kind) && entry.renderMode === "image"));
 }
 
+// 图表目录由服务端扫描整本生成；处理中的文献等页内容稳定后再刷新。
+const READER_CATALOG_REFRESH_DEBOUNCE_MS = 1500;
+
 async function syncReaderVisualCatalog(item) {
   const state = readerVisualCatalogState;
   const snapshot = readerVisualCatalogSnapshot(item);
   if (snapshot !== state.snapshot) {
-    if (state.documentId !== (item?.id || null)) state.navigationRevision++;
+    const sameDocument = state.documentId === (item?.id || null);
+    const hadCatalog = Boolean(state.catalog);
     state.snapshot = snapshot;
     state.documentId = item?.id || null;
+    if (sameDocument && hadCatalog) {
+      state.error = "";
+      state.loading = false;
+      state.debounceSnapshot = snapshot;
+      window.clearTimeout(state.refreshTimer);
+      state.refreshTimer = window.setTimeout(() => {
+        state.refreshTimer = 0;
+        state.debounceSnapshot = "";
+        syncReaderVisualCatalog(getSelectedDocument());
+      }, READER_CATALOG_REFRESH_DEBOUNCE_MS);
+      renderReaderVisualCatalog();
+      return;
+    }
+    window.clearTimeout(state.refreshTimer);
+    state.refreshTimer = 0;
+    state.debounceSnapshot = "";
+    if (!sameDocument) state.navigationRevision++;
     state.catalog = null;
     state.error = "";
     state.loading = false;
     state.revision++;
+  } else if (state.debounceSnapshot === snapshot) {
+    // 已排定「稳定后刷新」，这期间的每次重绘都不再单独拉图表目录。
+    renderReaderVisualCatalog();
+    return;
   }
   if (!ensureReaderVisualCatalog()) return;
   renderReaderVisualCatalog();
@@ -209,6 +237,9 @@ async function navigateReaderVisualCatalog(pageId, visualId) {
     if (token !== state.navigationRevision) return false;
     const live = getSelectedDocument(), page = live.pages.find((p) => p.id === pageId);
     if (!page || entry.sourceRevision !== page.processingRevision) throw new Error("图表目录已更新，请重试");
+    if (!pageTextLoaded(page)) await ensurePageText(live, page);
+    // 等待期间用户可能开始编辑当前页或点了别的图表，不能打断编辑。
+    if (readerEditing || token !== state.navigationRevision) return false;
     const contentKey = getReaderContentKey(live, page);
     selectedPageId = pageId;
     syncSelectionToUrl();

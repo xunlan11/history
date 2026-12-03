@@ -337,7 +337,7 @@ function moveToAdjacentReaderPage(direction) {
   }
 
   ensureSelectedPage(item);
-  const pages = item.pages.slice().sort((a, b) => a.pageNumber - b.pageNumber);
+  const pages = sortedDocumentPages(item);
   const currentIndex = Math.max(0, pages.findIndex((page) => page.id === selectedPageId));
   const nextPage = pages[currentIndex + direction];
 
@@ -355,7 +355,7 @@ function moveToReaderPageIndex(value) {
     return;
   }
 
-  const pages = item.pages.slice().sort((a, b) => a.pageNumber - b.pageNumber);
+  const pages = sortedDocumentPages(item);
   if (!pages.length) {
     renderAll();
     return;
@@ -402,7 +402,9 @@ function resumePendingProcessingTasks() {
   documents.forEach((item) => {
     if (isProcessingTaskPending(item)) {
       startProcessingPolling(item);
-      refreshProcessingDocument(item, { silent: true }).finally(() => renderAll());
+      // 刷新结果由 refreshProcessingDocument 内的增量刷新处理，不能整页重绘：
+      // 大文献的任务状态可能几秒后才返回，此时用户可能已经开始编辑正文。
+      refreshProcessingDocument(item, { silent: true });
     }
   });
 }

@@ -1,6 +1,8 @@
 const DOCUMENT_DRAG_LONG_PRESS_MS = 420;
 const DOCUMENT_DRAG_CANCEL_DISTANCE = 8;
 let documentDragState = null;
+// 阅读器当前正在请求正文的页；避免同一次重绘重复发起请求。
+let readerPageLoadKey = "";
 let suppressDocumentClickUntil = 0;
 let readerReturnView = "library";
 let readerEditing = false;
@@ -117,6 +119,17 @@ function renderConversationList() {
   if (!conversationList) {
     return;
   }
+  // 重建列表时滚动容器会被清空，scrollTop 会被浏览器夹到 0；
+  // 后台增量同步触发重绘时不应改变用户当前的浏览位置。
+  const scrollTop = conversationList.scrollTop;
+  try {
+    renderConversationListContent();
+  } finally {
+    conversationList.scrollTop = scrollTop;
+  }
+}
+
+function renderConversationListContent() {
   conversationList.innerHTML = "";
 
   if (!conversations.length) {
@@ -334,6 +347,18 @@ function renderDocumentList() {
 
 function renderBookShelf(listNode, countNode) {
   if (!listNode || !countNode) return;
+  // 重建卡片时 innerHTML 清空会让滚动容器在这一瞬间没有高度，scrollTop 被浏览器夹到 0；
+  // 后台增量同步等触发的重绘因此会把正在翻阅的书架弹回顶部。渲染前后保留滚动位置。
+  const stage = listNode.closest("[data-shelf-stage]");
+  const scrollTop = stage ? stage.scrollTop : 0;
+  try {
+    renderBookShelfContent(listNode, countNode);
+  } finally {
+    if (stage) stage.scrollTop = scrollTop;
+  }
+}
+
+function renderBookShelfContent(listNode, countNode) {
   const state = getShelfState();
   const folder = state.folders.find((entry) => entry.id === listNode.dataset.folderId);
   listNode.dataset.folderId = folder?.id || "";
@@ -384,6 +409,44 @@ function renderShelfSearchResults(listNode, countNode, scopedDocuments, query) {
   }
 }
 
+const BOOK_COVER_CLASSES = Array.from({ length: DOCUMENT_COVER_VARIANT_COUNT }, (_, index) => `cover-${index}`);
+
+// 把文献的可见字段写进一张已存在的卡片；新建卡片和原地刷新共用，保证两处显示一致。
+function fillBookCard(card, item, index) {
+  const openButton = card.querySelector(".select-document");
+  const cover = card.querySelector(".book-cover");
+  const canEdit = canEditDocument(item);
+  const uploadText = describeDocumentProcessingState(item.id);
+  const preparationText = typeof describeDocumentPreparation === "function" ? describeDocumentPreparation(item.id) : "";
+  const backendStatusPending = item.processingTask?.backendManaged &&
+    (isDocumentRegistrationPending(item) || isProcessingTaskPending(item));
+  const statusText = uploadText || preparationText || (backendStatusPending ? item.status : "");
+
+  card.classList.toggle("selected", item.id === selectedDocumentId);
+  card.classList.remove(...BOOK_COVER_CLASSES);
+  card.classList.add(`cover-${normalizeCoverVariant(item.coverVariant, index)}`);
+  card.classList.toggle("is-preparing", Boolean(!uploadText && preparationText));
+  card.classList.toggle("read-only", !canEdit);
+  card.dataset.documentId = item.id;
+  card.dataset.shelfKey = `document:${item.id}`;
+  card.dataset.documentIndex = String(index);
+  if (canEdit) openButton.removeAttribute("title");
+  else openButton.title = "预览公开文献，可下载到我的文献库后编辑";
+  card.querySelector(".book-title").textContent = getDocumentDisplayTitle(item);
+  card.querySelector(".book-year").textContent = item.year || "年份未录";
+  const pagesNode = card.querySelector(".book-pages");
+  pagesNode.textContent = statusText ? shortenDocumentCardStatus(statusText) : `${item.pages.length} 页`;
+  pagesNode.classList.toggle("is-status", Boolean(statusText));
+  if (statusText) pagesNode.title = statusText;
+  else pagesNode.removeAttribute("title");
+  card.querySelector(".book-author").textContent = item.author || "著者未录";
+  cover.setAttribute("aria-hidden", "true");
+  const coverImageSource = item.coverImageUrl || item.coverImageDataUrl || "";
+  cover.classList.toggle("image-cover", Boolean(coverImageSource));
+  if (coverImageSource) cover.style.setProperty("--cover-image", `url("${coverImageSource}")`);
+  else cover.style.removeProperty("--cover-image");
+}
+
 function createBookCard(item, index) {
   if (!cardTemplate) {
     return document.createDocumentFragment();
@@ -391,40 +454,9 @@ function createBookCard(item, index) {
   const node = cardTemplate.content.cloneNode(true);
   const card = node.querySelector("article");
   const openButton = node.querySelector(".select-document");
-  const cover = node.querySelector(".book-cover");
 
-  card.classList.toggle("selected", item.id === selectedDocumentId);
-  card.classList.add(`cover-${normalizeCoverVariant(item.coverVariant, index)}`);
-  card.dataset.documentId = item.id;
-  card.dataset.shelfKey = `document:${item.id}`;
-  card.dataset.documentIndex = String(index);
   card.setAttribute("aria-grabbed", "false");
-  const uploadText = describeDocumentProcessingState(item.id);
-  const preparationText = typeof describeDocumentPreparation === "function" ? describeDocumentPreparation(item.id) : "";
-  const backendStatusPending = item.processingTask?.backendManaged && (isDocumentRegistrationPending(item) || isProcessingTaskPending(item));
-  const statusText = uploadText || preparationText || (backendStatusPending ? item.status : "");
-  card.classList.toggle("is-preparing", Boolean(!uploadText && preparationText));
-  if (!canEditDocument(item)) {
-    card.classList.add("read-only");
-    openButton.title = "预览公开文献，可下载到我的文献库后编辑";
-  }
-  node.querySelector(".book-title").textContent = getDocumentDisplayTitle(item);
-  node.querySelector(".book-year").textContent = item.year || "年份未录";
-  const pagesNode = node.querySelector(".book-pages");
-  pagesNode.textContent = statusText ? shortenDocumentCardStatus(statusText) : `${item.pages.length} 页`;
-  pagesNode.classList.toggle("is-status", Boolean(statusText));
-  if (statusText) {
-    pagesNode.title = statusText;
-  } else {
-    pagesNode.removeAttribute("title");
-  }
-  node.querySelector(".book-author").textContent = item.author || "著者未录";
-  cover.setAttribute("aria-hidden", "true");
-  const coverImageSource = item.coverImageUrl || item.coverImageDataUrl || "";
-  if (coverImageSource) {
-    cover.classList.add("image-cover");
-    cover.style.setProperty("--cover-image", `url("${coverImageSource}")`);
-  }
+  fillBookCard(card, item, index);
 
   const openDocumentFromCard = async () => {
     if (Date.now() < suppressDocumentClickUntil || documentDragState?.phase === "dragging") {
@@ -469,6 +501,25 @@ function createBookCard(item, index) {
   });
 
   return node;
+}
+
+// 原地刷新已经渲染出来的卡片：不替换节点，保留焦点、悬停、文本选区与已绑定的事件。
+function refreshDocumentCardNode(documentId) {
+  const item = getLiveDocument(documentId);
+  if (!item) return false;
+  const index = documents.indexOf(item);
+  let updated = false;
+  document.querySelectorAll(".book-card[data-document-id]").forEach((card) => {
+    if (card.dataset.documentId !== documentId) return;
+    fillBookCard(card, item, index);
+    updated = true;
+  });
+  return updated;
+}
+
+// 书架搜索按文献信息过滤，标题/作者等变化可能改变命中集合，这种情况必须重排列表。
+function shelfSearchActive() {
+  return Boolean(getShelfSearchQuery(document.querySelector("[data-shelf-list]")));
 }
 
 function prepareDocumentDrag(event, card, itemId, kind = "document") {
@@ -760,6 +811,7 @@ function renderReader() {
     setReaderEditing(false);
     readerTitle.textContent = "未选择文献";
     readerPageInput.value = "";
+    readerPageInput.dataset.pageId = "";
     readerPageInput.disabled = true;
     readerPageInput.removeAttribute("max");
     readerPageTotal.textContent = "/ 0 页";
@@ -780,14 +832,26 @@ function renderReader() {
   }
 
   ensureSelectedPage(item);
-  if (!documentPagesReady(item)) {
-    ensureDocumentPages(item.id).then((loadedPages) => {
-      if (!loadedPages) return;
-      const current = getSelectedDocument();
-      if (current?.id === item.id) renderReader();
-    });
-  }
   const page = getSelectedPage();
+  // 按页懒加载：只请求当前页正文；加载完成后如果仍停在这页就重绘一次。
+  if (page && !pageTextLoaded(page) && !readerEditing) {
+    const loadKey = JSON.stringify([item.id, page.id]);
+    if (readerPageLoadKey !== loadKey) {
+      readerPageLoadKey = loadKey;
+      ensurePageText(item, page).then((loaded) => {
+        if (readerPageLoadKey === loadKey) readerPageLoadKey = "";
+        const current = getSelectedDocument();
+        if (!current || current.id !== item.id) return;
+        if (getSelectedPage()?.id !== page.id) return;
+        if (typeof readerEditing !== "undefined" && readerEditing) return;
+        if (!loaded) {
+          readerText.textContent = "本页载入失败，请稍后重试";
+          return;
+        }
+        renderReader();
+      });
+    }
+  }
   if (typeof syncReaderVisualCatalog === "function") syncReaderVisualCatalog(item);
   if (typeof syncReaderOutline === "function") syncReaderOutline(item);
   const canEdit = canEditDocument(item);
@@ -795,19 +859,26 @@ function renderReader() {
   if (!canEdit || readerEditingPageKey !== editingPageKey) readerEditing = false;
   readerEditingPageKey = editingPageKey;
   if (typeof syncReaderSearch === "function") syncReaderSearch(item);
-  const sortedPages = item.pages.slice().sort((a, b) => a.pageNumber - b.pageNumber);
+  const sortedPages = sortedDocumentPages(item);
   const pageIndex = Math.max(0, sortedPages.findIndex((entry) => entry.id === page?.id));
 
   readerTitle.textContent = getDocumentDisplayTitle(item);
-  readerPageInput.value = page ? String(pageIndex + 1) : "";
+  // 后台重绘（同步、处理进度）不能覆盖用户正在输入的页码：
+  // 只有输入框未聚焦、或确实翻到了另一页时才回填，否则保留用户输入。
+  const pageId = page?.id || "";
+  if (document.activeElement !== readerPageInput || readerPageInput.dataset.pageId !== pageId) {
+    readerPageInput.value = page ? String(pageIndex + 1) : "";
+  }
+  readerPageInput.dataset.pageId = pageId;
   readerPageInput.disabled = !page;
   readerPageInput.max = String(sortedPages.length);
   readerPageTotal.textContent = `/ ${sortedPages.length} 页`;
   readerPageStatus.setAttribute("aria-label", page ? `第 ${pageIndex + 1} 页，共 ${sortedPages.length} 页` : "未选择页");
   readerPrevPageButton.disabled = pageIndex <= 0;
   readerNextPageButton.disabled = pageIndex >= sortedPages.length - 1;
-  exportDocumentPdfButton.disabled = !documentPagesReady(item);
-  editDocumentButton.disabled = !page || !canEdit || !documentPagesReady(item);
+  // 导出会在点击时补齐整本页数据；编辑只依赖当前页正文。
+  exportDocumentPdfButton.disabled = !item.pages.length;
+  editDocumentButton.disabled = !page || !canEdit || !pageTextLoaded(page);
   if (typeof syncReviseDocumentButton === "function") syncReviseDocumentButton(item);
 
   if (typeof recordReaderProgress === "function") {
@@ -816,7 +887,7 @@ function renderReader() {
   const index = readerEditing ? null : getCachedReaderIndex(item, page);
   renderReaderOriginal(page, index);
   renderReaderText(page, index);
-  if (!readerEditing && page && typeof loadReaderContent === "function") {
+  if (!readerEditing && page && pageTextLoaded(page) && typeof loadReaderContent === "function") {
     const content = getCachedReaderContent(item, page);
     if (content) renderReaderVisualOverlay(page, content);
     else {
@@ -825,11 +896,12 @@ function renderReader() {
         const selected = getSelectedDocument(), selectedPage = getSelectedPage();
         if (!loaded || readerEditing || selected?.id !== item.id || selectedPage?.id !== page.id ||
             getReaderContentKey(selected, selectedPage) !== contentKey) return;
-        renderReader();
+        // 内容晚到时用户可能已经往下读了；重绘不能把正文滚回顶部。
+        preserveScrollPositions([readerText, readerOriginalPreview], () => renderReader());
       });
     }
   }
-  if (!readerEditing && !index && page) {
+  if (!readerEditing && !index && page && pageTextLoaded(page)) {
     const requestKey = getReaderIndexKey(item, page);
     loadReaderIndex(item.id, page.id).then((loaded) => {
       const selected = getSelectedDocument();
@@ -837,14 +909,17 @@ function renderReader() {
       if (!loaded || linkRevision !== readerLinkRenderRevision || readerEditing ||
           selected?.id !== item.id || selectedPage?.id !== page.id ||
           getReaderIndexKey(selected, selectedPage) !== requestKey) return;
-      readerOriginalPreview.replaceChildren();
-      readerText.replaceChildren();
-      renderReaderOriginal(selectedPage, loaded);
-      renderReaderText(selectedPage, loaded);
-      if (typeof getCachedReaderContent === "function") {
-        const content = getCachedReaderContent(selected, selectedPage);
-        if (content) renderReaderVisualOverlay(selectedPage, content);
-      }
+      // 索引晚到时同样保持阅读位置。
+      preserveScrollPositions([readerText, readerOriginalPreview], () => {
+        readerOriginalPreview.replaceChildren();
+        readerText.replaceChildren();
+        renderReaderOriginal(selectedPage, loaded);
+        renderReaderText(selectedPage, loaded);
+        if (typeof getCachedReaderContent === "function") {
+          const content = getCachedReaderContent(selected, selectedPage);
+          if (content) renderReaderVisualOverlay(selectedPage, content);
+        }
+      });
     });
   }
   if (typeof renderReaderAnnotation === "function") {
@@ -855,8 +930,9 @@ function renderReader() {
 
 function setReaderEditing(editing) {
   const item = getSelectedDocument();
-  readerEditing = Boolean(editing && item && getSelectedPage() && canEditDocument(item) &&
-    documentPagesReady(item));
+  const selectedPage = getSelectedPage();
+  readerEditing = Boolean(editing && item && selectedPage && canEditDocument(item) &&
+    pageTextLoaded(selectedPage));
   if (readerEditing) {
     resetReaderLink();
     // 清除句子节点再编辑，保存时始终读取普通正文。
@@ -1167,6 +1243,7 @@ async function saveReaderPageText(documentId, pageId, text) {
   Object.assign(page, normalizePageEntry(payload.page));
   item.updatedAt = new Date().toISOString();
   item.status = summarizeDocumentStatus(item);
+  item.__pagesRevision = (Number(item.__pagesRevision) || 0) + 1;
   cacheCurrentState();
   return page;
 }
@@ -1290,6 +1367,12 @@ function renderReaderOriginal(page, readerIndex = null) {
 }
 
 function renderReaderText(page, readerIndex = null, options = {}) {
+  // 索引页还没有正文：先显示载入提示，等 ensurePageText 完成后再渲染。
+  if (page && !pageTextLoaded(page)) {
+    readerText.classList.remove("is-empty");
+    readerText.textContent = "正在载入本页…";
+    return;
+  }
   const text = getPagePrimaryText(page);
   if (options.evidence !== false) showReaderEvidence(page, readerIndex);
 

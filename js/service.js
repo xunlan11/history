@@ -5,9 +5,11 @@ let versionRefreshPending = false;
 
 // 有未保存的整理文本编辑 / 进行中的上传时不能强刷，否则会丢内容。
 function versionRefreshBlocked() {
-  if (readerEditing) {
-    return true;
-  }
+  if (typeof readerEditing !== "undefined" && readerEditing) return true;
+  if (typeof readerDetailEditing !== "undefined" && readerDetailEditing) return true;
+  if (typeof chatTitleEditingId !== "undefined" && chatTitleEditingId) return true;
+  if (typeof conversationPromptEditor !== "undefined" && conversationPromptEditor) return true;
+  if (typeof registrationBatch !== "undefined" && registrationBatch) return true;
   return hasActiveDocumentUpload();
 }
 
@@ -180,8 +182,12 @@ async function refreshVersionStatus() {
         showVersionStatus("更新失败", "service-warn");
         return;
       }
-      // 先通知其它已打开的页面刷新，再刷新本页
+      // 先通知其它已打开的页面刷新；本页有未保存编辑时等编辑结束再刷新。
       broadcastPlatformReload();
+      if (versionRefreshBlocked()) {
+        versionRefreshPending = true;
+        return;
+      }
       reloadWithFreshAssets();
       return;
     }
