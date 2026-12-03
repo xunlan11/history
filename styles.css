@@ -4084,9 +4084,9 @@ body.home-resizing-row * {
   row-gap: clamp(16px, 2.5vh, 24px);
 }
 
-/* 侧栏极窄只剩一列时，书本也不会被拉成超大尺寸 */
+/* 侧栏极窄只剩一列时，书本也不会被拉成超大尺寸；
+   不能用 justify-self:center（会让网格项按内容收缩，书本/工具卡片宽窄不一） */
 .library-sidebar .book-card {
-  justify-self: center;
   max-width: 140px;
 }
 
