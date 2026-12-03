@@ -14,7 +14,7 @@ async function openPublicDocumentPreview(item, options = {}) {
   }
   // 预览要整本正文；阅读器按页懒加载，先补齐再生成。
   if (item && !documentPagesReady(item)) {
-    if (typeof showUploadToast === "function") showUploadToast("正在准备预览内容…", 3000);
+    showUploadToast("正在准备预览内容…", 3000);
     await ensureDocumentPages(item.id);
     const liveItem = getLiveDocument(item.id);
     if (!liveItem) {
@@ -115,7 +115,7 @@ async function exportPdf() {
   // 阅读器按页懒加载；导出需要整本正文，点击时再补齐。
   if (!documentPagesReady(item)) {
     const documentId = item.id;
-    if (typeof showUploadToast === "function") showUploadToast("正在准备导出内容…", 3000);
+    showUploadToast("正在准备导出内容…", 3000);
     await ensureDocumentPages(documentId);
     // 准备期间用户可能切换了文献或删除了它，导出始终针对点击时的那一本。
     const liveItem = getLiveDocument(documentId);

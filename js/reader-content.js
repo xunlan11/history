@@ -5,7 +5,7 @@ const readerVisualBoundContainers = new WeakSet();
 const readerVisualState = { pageKey: "", selected: null, hovered: null, sentenceActive: false };
 
 function getReaderContentKey(item, page) {
-  return JSON.stringify([typeof currentUser === "undefined" ? "" : currentUser?.id,
+  return JSON.stringify([currentUser?.id ?? "",
     item?.id, item?.processingRevision, item?.updatedAt, page?.id, page?.processingRevision,
     page?.readerContentRevision, page?.readerContentUpdatedAt, page?.updatedAt, page?.visualsExtracted,
     page?.visuals, page?.imageHash,
@@ -232,8 +232,7 @@ function appendReaderTextSlices(container, text, entry, index) {
 }
 
 function renderReaderContent(page, content, readerIndex = null) {
-  if ((typeof readerEditing !== "undefined" && readerEditing) || !isReaderContentValid(content, page) ||
-      typeof readerText === "undefined" || !readerText) return false;
+  if (readerEditing || !isReaderContentValid(content, page) || !readerText) return false;
   const fragment = document.createDocumentFragment();
   const figures = new Map();
   const index = readerContentSentenceIndex(readerIndex, page, content.displayedText);
@@ -302,8 +301,7 @@ function readerVisualRegions(region, width, height) {
 }
 
 function renderReaderVisualOverlay(page, content) {
-  if ((typeof readerEditing !== "undefined" && readerEditing) || !isReaderContentValid(content, page) ||
-      typeof readerOriginalPreview === "undefined" || !readerOriginalPreview) return false;
+  if (readerEditing || !isReaderContentValid(content, page) || !readerOriginalPreview) return false;
   readerOriginalPreview.querySelectorAll(".reader-visual-overlay").forEach((node) => node.remove());
   const image = readerOriginalPreview.querySelector(".reader-image-frame img");
   if (!image || !content.imageHash || !page.imageHash || page.imageHash !== content.imageHash) return false;
@@ -360,8 +358,7 @@ function renderReaderVisualOverlay(page, content) {
 
 function applyReaderVisualActive() {
   const active = readerVisualState.sentenceActive ? null : (readerVisualState.hovered || readerVisualState.selected);
-  for (const container of [typeof readerText === "undefined" ? null : readerText,
-    typeof readerOriginalPreview === "undefined" ? null : readerOriginalPreview]) {
+  for (const container of [readerText, readerOriginalPreview]) {
     container?.querySelectorAll("[data-reader-visual-id]").forEach((node) => {
       const matches = (state) => Boolean(state && node.dataset.readerVisualId === state.id &&
         (state.captionId ? node.dataset.readerCaptionId === state.captionId : !node.dataset.readerCaptionId));
@@ -488,7 +485,7 @@ function bindReaderVisualEvents(container) {
   const target = (event) => {
     if (bodyLinked(event.target)) return null;
     const node = event.target?.closest?.("[data-reader-visual-id]");
-    return node && container.contains(node) && !(typeof readerEditing !== "undefined" && readerEditing) ? node : null;
+    return node && container.contains(node) && !readerEditing ? node : null;
   };
   const relatedVisual = (event) => {
     const node = event.relatedTarget?.closest?.("[data-reader-visual-id]");

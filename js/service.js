@@ -5,11 +5,8 @@ let versionRefreshPending = false;
 
 // 有未保存的整理文本编辑 / 进行中的上传时不能强刷，否则会丢内容。
 function versionRefreshBlocked() {
-  if (typeof readerEditing !== "undefined" && readerEditing) return true;
-  if (typeof readerDetailEditing !== "undefined" && readerDetailEditing) return true;
-  if (typeof chatTitleEditingId !== "undefined" && chatTitleEditingId) return true;
+  if (readerEditing || readerDetailEditing || chatTitleEditingId || registrationBatch) return true;
   if (typeof conversationPromptEditor !== "undefined" && conversationPromptEditor) return true;
-  if (typeof registrationBatch !== "undefined" && registrationBatch) return true;
   return hasActiveDocumentUpload();
 }
 

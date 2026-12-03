@@ -293,7 +293,7 @@ async function openReaderSearchMatch(id) {
   const page = item?.pages.find((entry) => entry.id === match?.pageId);
   if (!match || !page) { syncReaderSearch(item); return; }
   if (!pageTextLoaded(page)) await ensurePageText(item, page);
-  if (typeof readerEditing !== "undefined" && readerEditing) return;
+  if (readerEditing) return;
   if (getSelectedDocument()?.id !== item.id) return;
   const source = match?.visualId ? getReaderVisualSource(page, match.sourceLayer) : { text: getReaderSearchText(page) };
   if (source?.text !== match.text) { syncReaderSearch(item); return; }
@@ -333,7 +333,7 @@ function refreshReaderSearchText() {
   const item = getSelectedDocument(), page = getSelectedPage();
   if (!readerSearchForm || !page || readerEditing || !readerText || readerText.classList.contains("is-empty")) return;
   // 检索结果在后台重跑时不能打断正在阅读/选中的正文，高亮等下次渲染再更新。
-  if (typeof selectionWithin === "function" && selectionWithin(".reader-text")) return;
+  if (selectionWithin(".reader-text")) return;
   readerText.replaceChildren();
   renderReaderText(page, getCachedReaderIndex(item, page), { evidence: false });
 }

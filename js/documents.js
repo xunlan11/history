@@ -843,7 +843,7 @@ function renderReader() {
         const current = getSelectedDocument();
         if (!current || current.id !== item.id) return;
         if (getSelectedPage()?.id !== page.id) return;
-        if (typeof readerEditing !== "undefined" && readerEditing) return;
+        if (readerEditing) return;
         if (!loaded) {
           readerText.textContent = "本页载入失败，请稍后重试";
           return;

@@ -84,12 +84,11 @@ def _b64url_decode(value: str) -> bytes:
 def verify_service_token(
     header_value: Optional[str],
     secret: str,
-    now: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
     """验证 SSO 签发的服务令牌（模块超管管理接口用）。无效/过期返回 None。"""
     if not secret:
         return None
-    now = int(time.time()) if now is None else now
+    now = int(time.time())
     parts = (header_value or "").strip().split(".")
     if len(parts) != 3 or parts[0] != _PREFIX:
         return None

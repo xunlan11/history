@@ -8,7 +8,7 @@ const readerVisualCatalogState = {
 
 function readerVisualCatalogSnapshot(item) {
   // 图表目录按页内容与图表版本生成；正文懒加载不参与判断。
-  return JSON.stringify([typeof currentUser === "undefined" ? "" : currentUser?.id, item?.id,
+  return JSON.stringify([currentUser?.id ?? "", item?.id,
     Number(item?.__pagesRevision) || 0, item?.catalogRevision]);
 }
 
@@ -43,11 +43,7 @@ function ensureReaderVisualCatalog() {
 
 function closeReaderVisualCatalog() {
   const state = readerVisualCatalogState;
-  if (typeof setReaderSidebarCardExpanded === "function") {
-    setReaderSidebarCardExpanded("catalog", false);
-  } else if (state.panel) {
-    state.panel.hidden = true;
-  }
+  setReaderSidebarCardExpanded("catalog", false);
   state.button?.focus();
 }
 

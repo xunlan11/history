@@ -281,7 +281,7 @@ def _evidence(chunk, row, metadata):
                    "publisher": metadata.get("publisher", "")}
 
 
-def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client, *, enabled: bool | None = None) -> dict:
+def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client) -> dict:
     import numpy as np
     reader_mode = request.mode == "reader"
     full_mode = request.mode in {"search", "chat", "reader"}
@@ -369,7 +369,7 @@ def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client
     fingerprint = None
     vector_top = []
     indexed_counts = Counter()
-    active = semantic_enabled() if enabled is None else enabled
+    active = semantic_enabled()
     if candidates and active:
         try:
             identity = embedding_client.describe()

@@ -162,8 +162,8 @@ async function submitDocumentRevision(batch) {
 
 function revealProcessingProgress() {
   // 重新处理开始后把「处理」卡片与工具栏一起展开，让用户直接看到任务进度。
-  if (typeof setReaderSidebarCardExpanded === "function") setReaderSidebarCardExpanded("progress", true);
-  if (readerSidebarStack?.hidden && typeof toggleReaderPanel === "function") toggleReaderPanel("sidebar");
+  setReaderSidebarCardExpanded("progress", true);
+  if (readerSidebarStack?.hidden) toggleReaderPanel("sidebar");
   document.querySelector("#reader-sidebar-progress")?.scrollIntoView({ block: "nearest" });
 }
 

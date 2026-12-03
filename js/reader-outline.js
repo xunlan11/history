@@ -10,7 +10,7 @@ const readerOutlineState = {
 
 function readerOutlineSnapshot(item) {
   // 目录按页内容生成；这里只比对页内容版本，正文懒加载补全不算内容变化。
-  return JSON.stringify([typeof currentUser === "undefined" ? "" : currentUser?.id, item?.id,
+  return JSON.stringify([currentUser?.id ?? "", item?.id,
     Number(item?.__pagesRevision) || 0]);
 }
 
@@ -251,7 +251,7 @@ function readerOutlineSentence(index, offset) {
 
 // 没有句子索引时（未校对的页），退回到「整理文本」里带偏移的文本节点。
 function scrollReaderOutlineTarget(offset) {
-  const container = typeof readerText === "undefined" ? null : readerText;
+  const container = readerText;
   const nodes = container?.querySelectorAll("[data-reader-text-start]") || [];
   if (!nodes.length) {
     if (container) container.scrollTop = 0;
@@ -275,11 +275,7 @@ async function navigateReaderOutline(id) {
   const token = ++state.navigationRevision;
   try {
     const beforePage = getSelectedPage();
-    if (typeof saveReaderBeforeVisualNavigation === "function") {
-      if (!await saveReaderBeforeVisualNavigation(item, beforePage)) throw new Error("请先保存当前页的修改");
-    } else if (readerEditing) {
-      throw new Error("请先保存当前页的修改");
-    }
+    if (!await saveReaderBeforeVisualNavigation(item, beforePage)) throw new Error("请先保存当前页的修改");
     if (getSelectedDocument()?.id !== item.id || token !== state.navigationRevision) return false;
     const live = getSelectedDocument();
     const page = live.pages.find((row) => row.id === entry.pageId);
@@ -291,7 +287,7 @@ async function navigateReaderOutline(id) {
     // 按页懒加载：先取回这页正文，再渲染与滚动定位。
     if (!pageTextLoaded(page)) await ensurePageText(live, page);
     // 等待期间用户可能已开始编辑或又点了别的目录项。
-    if (typeof readerEditing !== "undefined" && readerEditing) return false;
+    if (readerEditing) return false;
     if (getSelectedDocument()?.id !== item.id || token !== state.navigationRevision) return false;
     state.activeId = id;
     selectedPageId = page.id;
@@ -301,15 +297,13 @@ async function navigateReaderOutline(id) {
     if (token !== state.navigationRevision || getSelectedDocument()?.id !== live.id ||
         getSelectedPage()?.id !== page.id) return true;
     const currentPage = getSelectedPage();
-    const sentence = index && typeof isReaderIndexValid === "function" && isReaderIndexValid(index, currentPage)
+    const sentence = index && isReaderIndexValid(index, currentPage)
       ? readerOutlineSentence(index, entry.start) : null;
     if (sentence) {
       // 索引可能是在本次渲染之后才加载完的，重绘一次保证正文已经按句子切成节点。
       // 等待期间用户可能已进入编辑态，这时绝不能替换正在编辑的正文。
-      if (!readerEditing && typeof readerText !== "undefined" && readerText &&
-          !readerText.querySelector("[data-sentence-id]")) renderReader();
-      if (typeof setReaderCitationSentence === "function") setReaderCitationSentence(sentence.id);
-      else scrollReaderOutlineTarget(entry.start);
+      if (!readerEditing && readerText && !readerText.querySelector("[data-sentence-id]")) renderReader();
+      setReaderCitationSentence(sentence.id);
     } else {
       scrollReaderOutlineTarget(entry.start);
     }

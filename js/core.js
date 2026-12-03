@@ -1011,13 +1011,10 @@ function focusWithin(selector) {
 }
 
 function hasActiveEditor() {
-  if (typeof readerEditing !== "undefined" && readerEditing) return true;
-  if (typeof readerDetailEditing !== "undefined" && readerDetailEditing) return true;
-  if (typeof chatTitleEditingId !== "undefined" && chatTitleEditingId) return true;
+  if (readerEditing || readerDetailEditing || chatTitleEditingId) return true;
   if (typeof conversationPromptEditor !== "undefined" && conversationPromptEditor) return true;
   if (typeof conversationShareEditingId !== "undefined" && conversationShareEditingId) return true;
-  if (typeof documentDragState !== "undefined" && documentDragState) return true;
-  return false;
+  return Boolean(documentDragState);
 }
 
 // 用户此刻是否正在操作页面；任何后台重绘都必须等它结束。
@@ -1041,7 +1038,6 @@ function stopPendingServerDeltaTimer() {
 
 // 后台请求要求整体重绘时走这里：用户正在操作就先挂起，操作结束再补。
 function renderAllWhenIdle() {
-  if (typeof renderAll !== "function") return;
   if (isUserInteractionActive()) {
     pendingFullRender = true;
     startPendingServerDeltaTimer();
@@ -1068,22 +1064,21 @@ function regionIsBusy(region) {
   // 任何模态弹窗打开时，先不重绘背后的页面。
   if (document.querySelector("dialog[open]")) return true;
   if (region === "shelf") {
-    if (typeof documentDragState !== "undefined" && documentDragState) return true;
+    if (documentDragState) return true;
     return selectionWithin("[data-shelf-stage]");
   }
   if (region === "conversationList") {
     return focusWithin(".conversation-list") || selectionWithin(".conversation-list");
   }
   if (region === "feed") {
-    if (typeof chatTitleEditingId !== "undefined" && chatTitleEditingId) return true;
+    if (chatTitleEditingId) return true;
     if (typeof conversationPromptEditor !== "undefined" && conversationPromptEditor) return true;
     if (typeof conversationShareEditingId !== "undefined" && conversationShareEditingId) return true;
     return focusWithin(".message-scroll, .smart-actions, #reference-document-chips, #conversation-attachment-chips") ||
       selectionWithin(".message-scroll");
   }
   if (region === "reader") {
-    if (typeof readerEditing !== "undefined" && readerEditing) return true;
-    if (typeof readerDetailEditing !== "undefined" && readerDetailEditing) return true;
+    if (readerEditing || readerDetailEditing) return true;
     const selector = ".reader-text, .reader-notes, .reader-original-preview, .reader-sidebar, .reader-page-jump";
     return focusWithin(selector) || selectionWithin(selector);
   }
@@ -1147,7 +1142,7 @@ function flushPendingServerDelta() {
     pendingFullRender = false;
     pendingServerDelta = null;
     renderAll();
-    if (typeof renderSmartModeButtons === "function") renderSmartModeButtons();
+    renderSmartModeButtons();
     stopPendingServerDeltaTimer();
     return;
   }
@@ -1159,7 +1154,7 @@ function flushPendingServerDelta() {
 
 function applyServerRefresh(delta) {
   const pageName = document.body?.dataset?.page || "";
-  const selected = typeof getSelectedDocument === "function" ? getSelectedDocument() : null;
+  const selected = getSelectedDocument();
   const activeId = typeof selectedConversationId === "string" ? selectedConversationId : "";
 
   // 选中项被服务端调整（例如文献被删除）时状态牵连较多；等用户手头操作结束再整体重绘。
@@ -1168,24 +1163,22 @@ function applyServerRefresh(delta) {
       requeueServerDelta(delta);
       return;
     }
-    if (typeof renderAll === "function") {
-      renderAll();
-      if (typeof renderSmartModeButtons === "function") renderSmartModeButtons();
-    }
+    renderAll();
+    renderSmartModeButtons();
     return;
   }
 
   const cardChanged = [...delta.documents.values()].some((entry) => entry.card);
   const shelfStructureChanged = delta.shelf || delta.documentsAdded.size || delta.documentsRemoved.size;
   const shelfNeedsRebuild = shelfStructureChanged ||
-    (cardChanged && typeof shelfSearchActive === "function" && shelfSearchActive());
+    (cardChanged && shelfSearchActive());
   const hasDocumentUpdates = delta.documents.size || shelfStructureChanged;
 
   if (hasDocumentUpdates) {
     if (shelfNeedsRebuild) {
       if (regionIsBusy("shelf") || focusWithin("[data-shelf-stage]")) {
         requeueDocumentParts(delta, { includeShelf: true });
-      } else if (typeof renderDocumentList === "function") {
+      } else {
         renderDocumentList();
       }
     } else if (regionIsBusy("shelf")) {
@@ -1193,9 +1186,9 @@ function applyServerRefresh(delta) {
       requeueDocumentParts(delta);
     } else {
       for (const [documentId, entry] of delta.documents) {
-        if (entry.card && typeof refreshDocumentCardNode === "function") {
+        if (entry.card) {
           refreshDocumentCardNode(documentId);
-        } else if (entry.status && typeof refreshDocumentCardStatusIndicators === "function") {
+        } else if (entry.status) {
           refreshDocumentCardStatusIndicators(documentId);
         }
       }
@@ -1206,7 +1199,7 @@ function applyServerRefresh(delta) {
     delta.conversationsAdded.size || delta.conversationsRemoved.size;
   if (conversationStructureChanged) {
     if (regionIsBusy("conversationList")) requeueConversationParts(delta);
-    else if (typeof renderConversationList === "function") renderConversationList();
+    else renderConversationList();
   }
 
   const activeChanged = Boolean(activeId) && (
@@ -1220,14 +1213,14 @@ function applyServerRefresh(delta) {
       next.conversations.add(activeId);
       requeueServerDelta(next);
     } else {
-      if (typeof renderActiveConversation === "function") renderActiveConversation();
+      renderActiveConversation();
       if (typeof renderReferenceDocuments === "function") renderReferenceDocuments();
       if (typeof renderConversationAttachments === "function") renderConversationAttachments();
-      if (typeof renderSmartModeButtons === "function") renderSmartModeButtons();
+      renderSmartModeButtons();
     }
   }
 
-  const editingReader = typeof readerEditing !== "undefined" && readerEditing;
+  const editingReader = readerEditing;
   if (selected && pageName === "reader") {
     const cardEntry = delta.documents.get(selected.id);
     const changedPages = delta.pages.get(selected.id);
@@ -1245,8 +1238,8 @@ function applyServerRefresh(delta) {
             document.querySelector("#reader-notes"),
           ],
           () => {
-            if (typeof renderReader === "function") renderReader();
-            if (typeof renderReaderSidebar === "function") renderReaderSidebar();
+            renderReader();
+            renderReaderSidebar();
           },
         );
       }

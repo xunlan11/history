@@ -31,10 +31,10 @@ MAX_ATTEMPTS = 3
 RETRY_SECONDS = float(os.getenv("PROCESSING_RETRY_SECONDS", "10"))
 
 
-def _env_int(name, default, minimum=1):
+def _env_int(name, default):
     """环境变量读成整数；写错时退回默认值，不能因为一个配置笔误让调度器起不来。"""
     try:
-        return max(minimum, int(os.getenv(name, str(default))))
+        return max(1, int(os.getenv(name, str(default))))
     except (TypeError, ValueError):
         return default
 
@@ -51,12 +51,12 @@ STAGE_WORKERS = _env_int("PROCESSING_STAGE_WORKERS", 4)
 STAGE_LANES = _env_int("PROCESSING_STAGE_LANES", 1)
 
 
-def normalize_chunk_size(value, default=CHUNK_SIZE_DEFAULT):
+def normalize_chunk_size(value):
     """块大小只允许 1..CHUNK_SIZE_MAX；非法值退回默认值。"""
     try:
         size = int(value)
     except (TypeError, ValueError):
-        return default
+        return CHUNK_SIZE_DEFAULT
     return max(1, min(CHUNK_SIZE_MAX, size))
 
 

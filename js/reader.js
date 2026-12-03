@@ -118,11 +118,11 @@ function applyReaderSidebarCards() {
     if (button) button.setAttribute("aria-expanded", String(expanded));
     // 图表目录卡片展开时才拉取目录。
     if (key === "catalog" && expanded && typeof syncReaderVisualCatalog === "function") {
-      syncReaderVisualCatalog(typeof getSelectedDocument === "function" ? getSelectedDocument() : null);
+      syncReaderVisualCatalog(getSelectedDocument());
     }
     // 章节目录同理：展开时才识别/拉取。
     if (key === "chapters" && expanded && typeof syncReaderOutline === "function") {
-      syncReaderOutline(typeof getSelectedDocument === "function" ? getSelectedDocument() : null);
+      syncReaderOutline(getSelectedDocument());
     }
   });
   const empty = document.querySelector("#reader-sidebar-cards-empty");
@@ -198,7 +198,7 @@ const readerProgressSaveStates = new Map();
 let readerProgressLoadRevision = 0;
 
 function getReaderProgressKey(documentId) {
-  const userId = typeof currentUser !== "undefined" ? currentUser?.id : "";
+  const userId = currentUser?.id ?? "";
   return `${userId}\u0000${documentId}`;
 }
 
@@ -207,7 +207,7 @@ function getReaderProgressUrl(documentId) {
 }
 
 function getReaderProgressLocalStorageKey(documentId) {
-  const userId = typeof currentUser !== "undefined" ? currentUser?.id : "";
+  const userId = currentUser?.id ?? "";
   return `${SITE_STORAGE_PREFIX}.readerProgress.user-${userId}.document-${documentId}`;
 }
 

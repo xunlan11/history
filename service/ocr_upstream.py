@@ -158,11 +158,11 @@ def describe() -> dict[str, Any]:
     }
 
 
-def health(force: bool = False) -> dict[str, Any]:
+def health() -> dict[str, Any]:
     """探测服务端可达性。结果缓存 10 秒，避免前端轮询打爆服务端。"""
     now = time.monotonic()
     cached = _health_cache.get("value")
-    if cached is not None and not force and now - _health_cache.get("at", 0.0) < HEALTH_CACHE_SECONDS:
+    if cached is not None and now - _health_cache.get("at", 0.0) < HEALTH_CACHE_SECONDS:
         return cached
 
     summary = describe()

@@ -96,7 +96,7 @@ def mark_task_cancelled(task_id: str) -> bool:
     return True
 
 
-def cleanup_cancel_markers(max_age_seconds: int = CANCEL_MARKER_MAX_AGE_SECONDS) -> int:
+def cleanup_cancel_markers() -> int:
     if not CANCEL_DIR.exists():
         return 0
     now = time.time()
@@ -105,7 +105,7 @@ def cleanup_cancel_markers(max_age_seconds: int = CANCEL_MARKER_MAX_AGE_SECONDS)
         if not path.is_file():
             continue
         try:
-            if now - path.stat().st_mtime > max_age_seconds:
+            if now - path.stat().st_mtime > CANCEL_MARKER_MAX_AGE_SECONDS:
                 path.unlink()
                 removed += 1
         except OSError:
@@ -133,7 +133,7 @@ def cancel_task(task_id: str) -> int:
     return delete_task_storage(task_id)
 
 
-def cleanup_temp_files(max_age_seconds: int = TEMP_MAX_AGE_SECONDS) -> int:
+def cleanup_temp_files() -> int:
     """清理 temp/ 下的陈旧临时文件，给新登记腾地方。"""
     temp_dir = STORAGE_DIR / "temp"
     if not temp_dir.exists():
@@ -144,7 +144,7 @@ def cleanup_temp_files(max_age_seconds: int = TEMP_MAX_AGE_SECONDS) -> int:
         if not path.is_file():
             continue
         try:
-            if now - path.stat().st_mtime > max_age_seconds:
+            if now - path.stat().st_mtime > TEMP_MAX_AGE_SECONDS:
                 path.unlink()
                 removed += 1
         except OSError:
@@ -152,7 +152,7 @@ def cleanup_temp_files(max_age_seconds: int = TEMP_MAX_AGE_SECONDS) -> int:
     return removed
 
 
-def cleanup_orphan_task_dirs(max_age_seconds: int = ORPHAN_TASK_MAX_AGE_SECONDS) -> int:
+def cleanup_orphan_task_dirs() -> int:
     """清理没有 task.json 的空壳任务目录（提交中断留下的）。"""
     if not TASKS_DIR.exists():
         return 0
@@ -162,7 +162,7 @@ def cleanup_orphan_task_dirs(max_age_seconds: int = ORPHAN_TASK_MAX_AGE_SECONDS)
         if not task_dir.is_dir() or (task_dir / "task.json").exists():
             continue
         try:
-            if now - task_dir.stat().st_mtime > max_age_seconds:
+            if now - task_dir.stat().st_mtime > ORPHAN_TASK_MAX_AGE_SECONDS:
                 shutil.rmtree(task_dir, ignore_errors=True)
                 TASKS.pop(task_dir.name, None)
                 removed += 1

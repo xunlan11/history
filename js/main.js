@@ -115,12 +115,9 @@ newConversationButton?.addEventListener("click", () => {
   if (currentConversation && !(currentConversation.turns || []).length) {
     return;
   }
-  if (typeof conversationShareEditingId !== "undefined") {
-    conversationShareEditingId = "";
-    conversationShareSelectionIds = new Set();
-  }
-  createConversation("新对话", selectedSmartMode);
-  searchInput.value = "";
+  conversationShareEditingId = "";
+  conversationShareSelectionIds = new Set();
+  createConversation("新对话", selectedSmartMode);  searchInput.value = "";
   chronicleTopic.value = "";
   clearSmartResults();
   renderAll();

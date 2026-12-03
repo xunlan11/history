@@ -196,7 +196,8 @@ def split_paragraphs(text: str) -> list[str]:
     return [part.strip() for part in re.split(r"\n{2,}", text) if part.strip()]
 
 
-def _shingles(text: str, size: int = FINALIZE_SHINGLE_SIZE) -> set[str]:
+def _shingles(text: str) -> set[str]:
+    size = FINALIZE_SHINGLE_SIZE
     return {text[index:index + size] for index in range(max(0, len(text) - size + 1))}
 
 
