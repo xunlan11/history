@@ -472,7 +472,7 @@ curl --fail http://127.0.0.1:8080/health
 
 - 专用 key `~/.ssh/cloud-tunnel`，账号 `tunneluser`；目标 host key 走可信渠道写入 `known_hosts`（unit 用 `StrictHostKeyChecking=yes`）。
 - 数据端 sshd 需允许 `127.0.0.1:18080`、`127.0.0.1:11435`、`127.0.0.1:11436`（`AllowTcpForwarding` / `PermitListen` / key 的 `permitlisten`），改完先 `sshd -t`，保留当前会话再 reload。转发只绑 loopback。
-- 端口选 18080/11435 而非 8080/11434：数据端本地已被占用/留作回退。
+- 三路监听端口 `18080`、`11435`、`11436` 分别转发到模型端 `8080`、`11434`、`11436`；数据端 `8080` 被 `sub2api` 占用，OCR 走 18080。
 
 ```bash
 export TUNNEL_DEST='<专用SSH账号>@<新数据端SSH主机>'
@@ -819,7 +819,8 @@ curl -sSf --max-time 700 -H 'Content-Type: application/json' \
 | 文学站登录 410 / 无法登录 | 预期：sso 模式禁本地登录；要本地登录说明连错了站点或 `AUTH_MODE` 配错 |
 | 历史站也被要求 SSO | unit 未同步 `AUTH_MODE=local` 就重启（先 cp unit 再 restart） |
 | OCR 全部失败 | `/health` 看 `upstream.reachable`；`OCR_UPSTREAM_URL` 空 → 503 `ocr_upstream_not_configured` |
-| 隧道端口 LISTEN 但 curl 超时 | 僵尸会话占端口：`sudo -n ss -lntp` 找出监听 18080 / 11435 的 pid（属 `sshd: tunneluser`）→ `sudo -n kill <pid>`，约 6s 自动重连。**勿杀 VS Code 的 ubuntu 会话**，也不要用 ubuntu 账号的 `systemctl --user` 判断隧道死活 |
+| 隧道端口 LISTEN 但 curl 超时 | 僵尸会话占端口：`sudo -n ss -lntp` 找出监听 18080 / 11435 / 11436 的 pid（属 `sshd: tunneluser`）→ `sudo -n kill <pid>`，约 6s 自动重连。**勿杀 VS Code 的 ubuntu 会话**，也不要用 ubuntu 账号的 `systemctl --user` 判断隧道死活 |
+| 三个隧道端口全不可用 | 三路共用一条 ssh 且 `ExitOnForwardFailure=yes`：任一路绑定失败整条隧道不启动。模型端看 `systemctl --user status history-tunnel`，数据端查 18080/11435/11436 是否被占 |
 | LLM ready=false | 隧道 → 模型端 `ollama ps` → digest/上下文 → 数据端 `LLM_API_BASE`/`LLM_MODEL` |
 | 嵌入"已连接"但无语义结果 | 健康检查只看配置与模型列表；查索引状态、开关、查询前缀、真实 embed、权限 |
 | schema 报错 | 备份是否完整 schema 9；只读检查原库、保留原件，不做不兼容升级 |

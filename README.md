@@ -24,20 +24,21 @@ uv run python scripts/storage.py restore storage/backups/history-backup-YYYYMMDD
 
 ## 提示词索引
 
-- [页面标点](service/llm.py#L475-L538)
-- [页面校对](service/llm.py#L630-L699)
-- [元数据识别](service/llm.py#L742-L769)
-- [编年补充](service/llm.py#L811-L848)
+- [页面标点](service/llm.py#L484-L535)
+- [页面校对](service/llm.py#L657-L695)
+- [元数据识别](service/llm.py#L740-L765)
+- [编年补充](service/llm.py#L809-L844)
 - [证据回答](service/evidence.py#L101-L109)
 - [证据 JSON 模板](service/evidence.py#L96-L100)
-- [JSON 公共 system](service/llm.py#L886-L891)
-- [缺字段重试](service/llm.py#L918-L924)
-- [无材料对话](service/llm.py#L1210-L1216)
+- [JSON 公共 system](service/llm.py#L881-L888)
+- [缺字段重试](service/llm.py#L913-L919)
+- [无材料对话](service/llm.py#L1165-L1171)
 
 ### 待做
 
 1. 失败恢复。
 2. 自动备份。
+3. 图片可编辑。
 
 ### 测试
 
