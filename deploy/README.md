@@ -51,8 +51,7 @@ curl -s http://127.0.0.1:8665/health
 | 模型端 | `history-ocr` | `127.0.0.1:8080` | `deploy/service/history-ocr.service` | PaddleX PP-StructureV3，CPU |
 | 模型端 | `history-llm` | `127.0.0.1:11434` | `deploy/service/history-llm.service` | Ollama 生成（Spark-X2.6-4B） |
 | 模型端 | `history-embedding` | `127.0.0.1:11436` | `deploy/service/history-embedding.service` | Ollama 嵌入，固定 CPU |
-| 模型端 | `history-tunnel` | 数据端 `18080`→`8080`、`11435`→`11434` | `deploy/service/history-tunnel.service` | 反向 SSH 隧道 |
-| 模型端 | `history-embedding-tunnel` | 数据端 `11436`→`11436` | `deploy/service/history-embedding-tunnel.service` | 独立嵌入隧道 |
+| 模型端 | `history-tunnel` | 数据端 `18080`→`8080`、`11435`→`11434`、`11436`→`11436` | `deploy/service/history-tunnel.service` | 反向 SSH 隧道（三路转发合一） |
 
 - 同名 `history-ocr` / `history-llm` 在两端都有，**执行命令前必须确认当前主机**。
 - 两站共用一份代码（`history/`）与一个发布目录 `history/.deploy/current`；DB、files、ocr-storage 各自独立。
@@ -132,7 +131,7 @@ curl -s http://127.0.0.1:8665/health
 | `pyproject.toml` / `uv.lock` | `uv sync` 后重启**全部** `uv run` 服务 |
 | `deploy/data/*.service`、`/etc/*.env` | 复制/编辑 + `daemon-reload` + 重启对应服务（**先同步 unit 再重启**） |
 | 模型端 `service/ocr_model*.py`、`PP-StructureV3-cpu.yaml`、`deploy/service/history-ocr.service` | `systemctl --user restart history-ocr` |
-| 模型端隧道 unit | `systemctl --user restart history-tunnel`（或 `history-embedding-tunnel`） |
+| 模型端隧道 unit | `systemctl --user restart history-tunnel` |
 
 判断"要不要重启"的标准动作：`git diff --name-only <上次重启提交>..HEAD -- service/`，再对照本表；并用 `systemctl show -p ActiveEnterTimestamp <unit>` 与提交时间比对。
 
@@ -477,14 +476,12 @@ curl --fail http://127.0.0.1:8080/health
 
 ```bash
 export TUNNEL_DEST='<专用SSH账号>@<新数据端SSH主机>'
-for name in history-tunnel history-embedding-tunnel; do
-  sed "s|tunneluser@192.144.141.60|$TUNNEL_DEST|g" \
-      "$HOME/history-service/deploy/service/$name.service" > "$HOME/.config/systemd/user/$name.service"
-done
+sed "s|tunneluser@192.144.141.60|$TUNNEL_DEST|g" \
+    "$HOME/history-service/deploy/service/history-tunnel.service" > "$HOME/.config/systemd/user/history-tunnel.service"
 chmod 600 "$HOME/.ssh/cloud-tunnel"
 ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -i "$HOME/.ssh/cloud-tunnel" "$TUNNEL_DEST" true
 systemctl --user daemon-reload
-systemctl --user enable --now history-tunnel.service history-embedding-tunnel.service
+systemctl --user enable --now history-tunnel.service
 ```
 
 key 禁止远程命令时，去掉 `ssh ... true`，改为前台跑 unit 里的 `ssh -NT ... -R ...`，用数据端请求验证后退出，再启动 unit。

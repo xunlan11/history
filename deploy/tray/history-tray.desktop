@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=问渠服务托盘
+Comment=一键开关本地 LLM、OCR、嵌入与隧道服务
+Exec=/usr/bin/python3 /home/xunlan/history/deploy/tray/history_tray.py
+Terminal=false
+Categories=Utility;
+X-GNOME-Autostart-enabled=true
