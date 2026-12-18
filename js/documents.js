@@ -5,6 +5,7 @@ let documentDragState = null;
 let readerPageLoadKey = "";
 let suppressDocumentClickUntil = 0;
 let readerReturnView = "library";
+let readerReturnFolderId = "";
 let readerEditing = false;
 let chatTitleEditingId = "";
 
@@ -22,9 +23,10 @@ function returnFromReader() {
   setView(readerReturnView);
 }
 
-// 当前书架所在的文件夹（首页↔文献库互跳时带上它，落到对面还是同一层）。
+// 当前书架所在的文件夹（首页↔文献库互跳、进出文献页时带上它，落到对面还是同一层）。
 function getCurrentShelfFolderId() {
-  return (documentList || allDocumentList)?.dataset.folderId || "";
+  const listNode = documentList || allDocumentList;
+  return listNode ? listNode.dataset.folderId || "" : readerReturnFolderId;
 }
 
 function setView(name) {
@@ -36,6 +38,8 @@ function setView(name) {
   const url = new URL(route, window.location.href);
   if (name === "reader" && selectedDocumentId) {
     url.searchParams.set("document", selectedDocumentId);
+    const folderId = getCurrentShelfFolderId();
+    if (folderId) url.searchParams.set("folder", folderId);
   } else if (name === "documents" || name === "library") {
     const folderId = getCurrentShelfFolderId();
     if (folderId) url.searchParams.set("folder", folderId);
@@ -57,12 +61,12 @@ function applyRouteSelection() {
   const pageId = params.get("page");
 
   // 从对面页带过来的文件夹：确认存在就先把书架切到那一层，后面的首次渲染就是它。
+  // 文献页没有书架列表，记下来供返回时带回首页/文献库。
   const folderId = params.get("folder");
-  if (folderId) {
+  if (folderId && getShelfState().folders.some((entry) => entry.id === folderId)) {
     const listNode = documentList || allDocumentList;
-    if (listNode && getShelfState().folders.some((entry) => entry.id === folderId)) {
-      listNode.dataset.folderId = folderId;
-    }
+    if (listNode) listNode.dataset.folderId = folderId;
+    else readerReturnFolderId = folderId;
   }
 
   if (params.get("publicLibrary") === "true") {
