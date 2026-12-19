@@ -135,8 +135,8 @@ class EmbeddingClient:
         identity = self.describe()
         return self._embed([self.document_prefix + text for text in texts], identity.dimensions)
 
-    def embed_query(self, text: str) -> list[float]:
-        identity = self.describe()
+    def embed_query(self, text: str, identity: ModelIdentity | None = None) -> list[float]:
+        identity = identity or self.describe()
         return self._embed([self.query_prefix + text], identity.dimensions)[0]
 
 

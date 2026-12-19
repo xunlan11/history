@@ -559,6 +559,10 @@ def ensure_change_log(connection: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_change_log_document "
         "ON change_log(document_id, seq)"
     )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_change_log_changed_at "
+        "ON change_log(changed_at)"
+    )
 
 
 def record_change(
@@ -939,7 +943,13 @@ def rehydrate_conversation_files(connection: sqlite3.Connection, conversation: d
     return conversation
 
 
-def apply_asset_to_document(document: dict[str, Any], asset: dict[str, Any]) -> None:
+def document_page_map(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {str(page.get("id") or ""): page for page in document.get("pages") or []
+            if isinstance(page, dict) and page.get("id")}
+
+
+def apply_asset_to_document(document: dict[str, Any], asset: dict[str, Any],
+                            pages_by_id: dict[str, dict[str, Any]] | None = None) -> None:
     role = asset["role"]
     if role == "source":
         document["sourceFile"] = asset
@@ -959,26 +969,26 @@ def apply_asset_to_document(document: dict[str, Any], asset: dict[str, Any]) -> 
 
     if role.startswith("page-visual:"):
         visual_id = role.removeprefix("page-visual:")
-        for page in document.get("pages") or []:
-            if page.get("id") == asset["pageId"]:
-                for visual in page.get("visuals") or []:
-                    if visual.get("id") == visual_id:
-                        visual.update(asset=asset, url=asset["url"])
-                        visual.pop("imageDataUrl", None)
+        pages_by_id = pages_by_id if pages_by_id is not None else document_page_map(document)
+        page = pages_by_id.get(str(asset.get("pageId") or ""))
+        if page is not None:
+            for visual in page.get("visuals") or []:
+                if visual.get("id") == visual_id:
+                    visual.update(asset=asset, url=asset["url"])
+                    visual.pop("imageDataUrl", None)
         return
 
     if role == "page-image":
-        pages = document.get("pages") if isinstance(document.get("pages"), list) else []
-        for page in pages:
-            if str(page.get("id") or "") == asset["pageId"]:
-                page["imageUrl"] = asset["url"]
-                page["imageFile"] = asset
-                page["imageHash"] = asset["sha256"]
-                page["imageMimeType"] = asset["mimeType"]
-                page["imageSize"] = asset["size"]
-                if str(page.get("imageDataUrl") or "").startswith("data:"):
-                    page["imageDataUrl"] = ""
-                break
+        pages_by_id = pages_by_id if pages_by_id is not None else document_page_map(document)
+        page = pages_by_id.get(str(asset.get("pageId") or ""))
+        if page is not None:
+            page["imageUrl"] = asset["url"]
+            page["imageFile"] = asset
+            page["imageHash"] = asset["sha256"]
+            page["imageMimeType"] = asset["mimeType"]
+            page["imageSize"] = asset["size"]
+            if str(page.get("imageDataUrl") or "").startswith("data:"):
+                page["imageDataUrl"] = ""
 
 
 def materialize_document_assets(
@@ -993,6 +1003,7 @@ def materialize_document_assets(
     `page_ids` 非空时只处理这些页，供调度器每阶段完成时增量保存使用；
     默认 None 表示全量（浏览器的整本推送、下载副本等）。
     """
+    pages_by_id = document_page_map(document)
     cover_data_url = str(document.get("coverImageDataUrl") or "")
     if cover_data_url.startswith("data:"):
         asset = store_data_url_asset(
@@ -1004,7 +1015,7 @@ def materialize_document_assets(
             timestamp=timestamp,
         )
         if asset:
-            apply_asset_to_document(document, asset)
+            apply_asset_to_document(document, asset, pages_by_id)
 
     for page in document.get("pages") or []:
         page_id = str(page.get("id") or "").strip()
@@ -1018,7 +1029,7 @@ def materialize_document_assets(
                 role="page-image", data_url=image_data_url,
                 original_name=page.get("imageName") or f"page-{page.get('pageNumber') or ''}.png", timestamp=timestamp)
             if asset:
-                apply_asset_to_document(document, asset)
+                apply_asset_to_document(document, asset, pages_by_id)
         active_roles = set()
         for visual in page.get("visuals") or []:
             role = "page-visual:" + str(visual["id"])
@@ -1031,7 +1042,7 @@ def materialize_document_assets(
                     role=role, data_url=image_data, original_name=f"{visual['id']}.png", timestamp=timestamp)
                 if not asset:
                     raise ValueError("图表图像无法保存")
-                apply_asset_to_document(document, asset)
+                apply_asset_to_document(document, asset, pages_by_id)
         if page.get("visualsExtracted"):
             for row in connection.execute("SELECT id,role FROM document_files WHERE document_id=? AND page_id=? AND role LIKE 'page-visual:%' AND deleted_at IS NULL", (document_id, page_id)):
                 if row["role"] not in active_roles:
@@ -1053,8 +1064,9 @@ def rehydrate_document_assets(connection: sqlite3.Connection, document: dict[str
         (document_id,),
     ).fetchall()
 
+    pages_by_id = document_page_map(document) if document.get("pages") else None
     for row in rows:
-        apply_asset_to_document(document, public_asset(row))
+        apply_asset_to_document(document, public_asset(row), pages_by_id)
 
     return document
 
@@ -1077,7 +1089,8 @@ def document_payload(document: dict[str, Any]) -> str:
 
 
 _PAGE_TEXT_FIELDS = ("ocrText", "normalizedText", "punctuationDraftText", "punctuatedText")
-_PAGE_BULK_FIELDS = frozenset(_PAGE_TEXT_FIELDS) | {"visuals", "imageFile", "imageHash", "readerIndexTextHash"}
+_PAGE_BULK_FIELDS = frozenset(_PAGE_TEXT_FIELDS) | {"visuals", "imageFile", "imageHash", "readerIndexTextHash",
+                                        "outlineItems", "punctuationDraftOutline", "ocr"}
 
 
 def page_index_entry(page: dict[str, Any]) -> dict[str, Any]:
@@ -1092,12 +1105,48 @@ def page_index_entry(page: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
+_PAGE_INDEX_BULK_PATHS = ", ".join(f"'$.{name}'" for name in sorted(_PAGE_BULK_FIELDS))
+_PAGE_INDEX_SQL = f"""
+    SELECT document_id,
+           json_remove(payload, {_PAGE_INDEX_BULK_PATHS}) AS payload,
+           CASE WHEN length(COALESCE(json_extract(payload,'$.punctuatedText'),''))>0
+                  OR length(COALESCE(json_extract(payload,'$.ocrText'),''))>0
+                THEN 1 ELSE 0 END AS has_text,
+           length(COALESCE(NULLIF(json_extract(payload,'$.punctuatedText'),''),
+                           json_extract(payload,'$.ocrText'), '')) AS text_length,
+           CASE WHEN length(COALESCE(json_extract(payload,'$.punctuatedText'),''))>0
+                THEN 1 ELSE 0 END AS has_processed
+    FROM document_pages
+    WHERE deleted_at IS NULL AND document_id IN (%s)
+    ORDER BY page_number
+"""
+
+
+def load_page_indexes(connection: sqlite3.Connection, document_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """SQL 端剔除页正文等大字段后返回页索引，避免整本解析巨型 JSON。"""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    values = [str(value) for value in document_ids if str(value)]
+    for start in range(0, len(values), 400):
+        chunk = values[start:start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in connection.execute(_PAGE_INDEX_SQL % placeholders, chunk):
+            page = json_load(row["payload"])
+            page["hasText"] = bool(row["has_text"])
+            page["textLength"] = int(row["text_length"] or 0)
+            page["hasProcessedText"] = bool(row["has_processed"])
+            # 索引条目本身没有正文，客户端按页懒加载后再置为 True。
+            page["__textLoaded"] = False
+            grouped.setdefault(row["document_id"], []).append(page)
+    return grouped
+
+
 def active_payloads(
     connection: sqlite3.Connection,
     table: Literal["documents", "conversations"],
     user: dict[str, Any] | None = None,
     entity_ids: list[str] | None = None,
     include_pages: bool = True,
+    rehydrate_assets: bool = True,
 ) -> list[dict[str, Any]]:
     where = f"{table}.deleted_at IS NULL"
     params: list[Any] = []
@@ -1158,17 +1207,26 @@ def active_payloads(
                 payload["creator"] = {"username": row["owner_username"]}
             if provenance.get("modifier"):
                 payload["modifier"] = provenance["modifier"]
-            result.append(rehydrate_document_assets(connection, payload))
+            result.append(rehydrate_document_assets(connection, payload) if rehydrate_assets else payload)
         return result
+    shares: dict[str, sqlite3.Row] = {}
+    conversation_ids = [str(payload.get("id") or "") for payload in payloads]
+    for start in range(0, len(conversation_ids), 400):
+        chunk = [value for value in conversation_ids[start:start + 400] if value]
+        if not chunk:
+            continue
+        placeholders = ",".join("?" for _ in chunk)
+        for share in connection.execute(
+            "SELECT conversation_id, token, selected_turn_ids, active, updated_at FROM conversation_shares "
+            f"WHERE conversation_id IN ({placeholders}) AND active = 1 AND deleted_at IS NULL",
+            chunk,
+        ):
+            shares[str(share["conversation_id"])] = share
     result = []
     for row, payload in zip(rows, payloads):
         payload["ownerId"] = row["owner_id"]
         payload = rehydrate_conversation_files(connection, payload)
-        share = connection.execute(
-            "SELECT token, selected_turn_ids, active, updated_at FROM conversation_shares "
-            "WHERE conversation_id = ? AND active = 1 AND deleted_at IS NULL",
-            (str(payload.get("id") or ""),),
-        ).fetchone()
+        share = shares.get(str(payload.get("id") or ""))
         if share:
             payload["share"] = {
                 "token": share["token"],
@@ -1224,15 +1282,17 @@ def upsert_documents(connection: sqlite3.Connection, documents: list[dict[str, A
             continue
 
         existing = connection.execute(
-            "SELECT version, owner_id, payload FROM documents WHERE id = ?",
+            "SELECT version, owner_id, payload, sort_order, deleted_at, visibility FROM documents WHERE id = ?",
             (document_id,),
         ).fetchone()
         if existing and existing["owner_id"] != user["id"]:
             continue
 
-        stored_document = processing_scheduler.preserve_server_fields(connection, dict(document))
-        # 本地只持有页索引时不能拿空正文覆盖服务端页。
-        pages_loaded = stored_document.pop("__pagesLoaded", True) is not False
+        raw_document = dict(document)
+        # 本地只持有页索引时不能拿空正文覆盖服务端页，也无需读出服务端整本页。
+        pages_loaded = raw_document.pop("__pagesLoaded", True) is not False
+        stored_document = processing_scheduler.preserve_server_fields(
+            connection, raw_document, include_pages=pages_loaded)
         # 创建者/修改者归属由服务端维护：同步请求不能新增、修改或清除。
         for field in ("creator", "modifier", "provenance"):
             stored_document.pop(field, None)
@@ -1251,15 +1311,21 @@ def upsert_documents(connection: sqlite3.Connection, documents: list[dict[str, A
         stored_document.pop("canEdit", None)
         if pages_loaded:
             materialize_document_assets(connection, document_id, stored_document, timestamp)
-            source_pdf = document_source_pdf(connection, document_id)
-            for page in stored_document.get("pages") or []:
-                reader_index.reconcile_reader_index(connection, document_id, page, timestamp, source_pdf=source_pdf)
+            loaded_pages = stored_document.get("pages") or []
+            source_pdf = document_source_pdf(connection, document_id) if loaded_pages else None
+            with reader_index.open_pdf_document(source_pdf) as pdf_document:
+                for page in loaded_pages:
+                    reader_index.reconcile_reader_index(connection, document_id, page, timestamp,
+                                                        source_pdf=source_pdf, pdf_document=pdf_document)
         else:
             stored_document.pop("pages", None)
         payload = document_payload(stored_document)
 
         visibility = "public" if stored_document.get("visibility") == "public" else "private"
-        if existing:
+        unchanged = (existing is not None and existing["deleted_at"] is None
+                     and existing["payload"] == payload and existing["sort_order"] == sort_order
+                     and existing["visibility"] == visibility)
+        if existing and not unchanged:
             connection.execute(
                 """
                 UPDATE documents
@@ -1268,7 +1334,7 @@ def upsert_documents(connection: sqlite3.Connection, documents: list[dict[str, A
                 """,
                 (payload, sort_order, timestamp, visibility, user["id"], document_id, user["id"]),
             )
-        else:
+        elif existing is None:
             connection.execute(
                 """
                 INSERT INTO documents(id, payload, sort_order, updated_at, deleted_at, version, owner_id, visibility)
@@ -1366,7 +1432,7 @@ def upsert_conversations(connection: sqlite3.Connection, conversations: list[dic
             continue
 
         existing = connection.execute(
-            "SELECT version, owner_id, payload FROM conversations WHERE id = ?",
+            "SELECT version, owner_id, payload, sort_order, deleted_at FROM conversations WHERE id = ?",
             (conversation_id,),
         ).fetchone()
         if existing and existing["owner_id"] != user["id"]:
@@ -1376,7 +1442,9 @@ def upsert_conversations(connection: sqlite3.Connection, conversations: list[dic
         stored.pop("share", None)
         payload = json_dump(stored)
 
-        if existing:
+        unchanged = (existing is not None and existing["deleted_at"] is None
+                     and existing["payload"] == payload and existing["sort_order"] == sort_order)
+        if existing and not unchanged:
             connection.execute(
                 """
                 UPDATE conversations
@@ -1385,7 +1453,7 @@ def upsert_conversations(connection: sqlite3.Connection, conversations: list[dic
                 """,
                 (payload, sort_order, timestamp, conversation_id, user["id"]),
             )
-        else:
+        elif existing is None:
             connection.execute(
                 """
                 INSERT INTO conversations(id, owner_id, payload, sort_order, updated_at, deleted_at, version)
@@ -1588,11 +1656,19 @@ def build_snapshot(
     user: dict[str, Any] | None = None,
     indexed_pages: bool = False,
 ) -> dict[str, Any]:
-    documents = active_payloads(connection, "documents", user)
     if indexed_pages:
+        documents = active_payloads(connection, "documents", user, include_pages=False, rehydrate_assets=False)
+        pages_by_document = load_page_indexes(connection, [str(item.get("id") or "") for item in documents])
         for document in documents:
-            document["pages"] = [page_index_entry(page) for page in document.get("pages") or []]
+            document["pages"] = pages_by_document.get(str(document.get("id") or ""), [])
             document["__pagesLoaded"] = False
+            rehydrate_document_assets(connection, document)
+            document["pages"] = [
+                {key: value for key, value in page.items() if key not in _PAGE_BULK_FIELDS}
+                for page in document["pages"]
+            ]
+    else:
+        documents = active_payloads(connection, "documents", user)
     return {
         "schemaVersion": SCHEMA_VERSION,
         "documents": documents,
@@ -1862,10 +1938,12 @@ def public_processing_document(
     connection: sqlite3.Connection,
     document_id: str,
     user: dict[str, Any],
+    include_pages: bool = True,
 ) -> dict[str, Any]:
     # 使用与初始化流程相同的可见性和资产投影；只取这一篇，不遍历整个文献库。
     return next(
-        doc for doc in active_payloads(connection, "documents", user, entity_ids=[document_id])
+        doc for doc in active_payloads(connection, "documents", user, entity_ids=[document_id],
+                                       include_pages=include_pages)
         if doc["id"] == document_id
     )
 
@@ -2141,25 +2219,14 @@ def document_preparation() -> dict[str, Any]:
             # 嵌入模型从未跑起来，队列里不会有任务；此时报进度只会永远停在排队中。
             return {"items": []}
         fingerprint = row["fingerprint"]
-        # 先用语义表圈出候选文献，避免为了读 provenance 逐个解析大 payload。
-        # 一律先用 owner 过滤，既省扫描也避免读别人的行。
-        candidates = {r["document_id"] for r in connection.execute(
-            "SELECT DISTINCT p.document_id FROM document_pages p JOIN documents d ON d.id=p.document_id "
-            "JOIN semantic_jobs j ON j.page_id=p.id "
-            "WHERE d.owner_id=? AND d.deleted_at IS NULL AND p.deleted_at IS NULL "
-            "AND j.model_fingerprint=? AND j.status<>'ready'", (user["id"], fingerprint))}
-        candidates |= {r["document_id"] for r in connection.execute(
-            "SELECT DISTINCT s.document_id FROM semantic_sources s JOIN documents d ON d.id=s.document_id "
-            "WHERE d.owner_id=? AND d.deleted_at IS NULL AND NOT EXISTS "
-            "(SELECT 1 FROM semantic_jobs j WHERE j.page_id=s.page_id AND j.model_fingerprint=?)",
-            (user["id"], fingerprint))}
-        for document_id in sorted(candidates):
-            owned = connection.execute("SELECT payload FROM documents WHERE id=? AND owner_id=? AND deleted_at IS NULL",
-                                       (document_id, user["id"])).fetchone()
-            if not owned:
-                continue
-            if not (json_load(owned["payload"]).get("provenance") or {}).get("sourceDocumentId"):
-                continue
+        # 只有公开文献下载副本才需要汇报进度；直接在文献元数据里筛 provenance，
+        # 避免为了判断几篇副本去扫描全用户几十万条语义任务/源表。
+        downloaded = [r["id"] for r in connection.execute(
+            "SELECT id FROM documents WHERE owner_id=? AND deleted_at IS NULL "
+            "AND json_extract(payload, '$.provenance.sourceDocumentId') IS NOT NULL "
+            "AND json_extract(payload, '$.provenance.sourceDocumentId') <> ''",
+            (user["id"],))]
+        for document_id in downloaded:
             state = document_preparation_state(connection, document_id, fingerprint)
             if state:
                 items.append(state)
@@ -2281,8 +2348,9 @@ def document_processing_status(document_id: str, request: Request):
         row = connection.execute("SELECT owner_id,visibility FROM documents WHERE id=? AND deleted_at IS NULL", (document_id,)).fetchone()
         if not row or (row["owner_id"] != user["id"] and row["visibility"] != "public"):
             raise HTTPException(status_code=404, detail="文献不存在")
-        document = public_processing_document(connection, document_id, user)
-        if pages_index_requested(request):
+        index_only = pages_index_requested(request)
+        document = public_processing_document(connection, document_id, user, include_pages=not index_only)
+        if index_only:
             # 进度轮询只回任务状态：页状态与正文走 /api/changes 增量。
             document["pages"] = []
             document["__pagesLoaded"] = False
@@ -3266,13 +3334,27 @@ def _changes_payload(connection: sqlite3.Connection, user: dict[str, Any], since
         return {"reset": True, "cursor": str(cursor)}
     rows = connection.execute(
         """
-        SELECT entity, entity_id, document_id, op, MAX(seq) AS seq
-        FROM change_log
-        WHERE seq > ?
-        GROUP BY entity, entity_id
+        SELECT c.entity, c.entity_id, c.document_id, c.op, MAX(c.seq) AS seq
+        FROM change_log c
+        WHERE c.seq > ?
+          AND (
+            (c.entity = 'shelf' AND c.entity_id = ?)
+            OR (c.entity = 'conversation' AND NOT EXISTS (
+                SELECT 1 FROM conversations cv
+                WHERE cv.id = c.entity_id AND cv.owner_id <> ?))
+            OR (c.entity = 'document' AND NOT EXISTS (
+                SELECT 1 FROM documents d
+                WHERE d.id = c.entity_id AND d.visibility <> 'public'
+                  AND COALESCE(d.owner_id, -1) <> ?))
+            OR (c.entity = 'page' AND NOT EXISTS (
+                SELECT 1 FROM documents d
+                WHERE d.id = c.document_id AND d.visibility <> 'public'
+                  AND COALESCE(d.owner_id, -1) <> ?))
+          )
+        GROUP BY c.entity, c.entity_id
         ORDER BY seq ASC
         """,
-        (since,),
+        (since, f"user-{user['id']}", user["id"], user["id"], user["id"]),
     ).fetchall()
     if not rows:
         return {
@@ -3365,19 +3447,32 @@ async def wait_changes(
     """
     user = current_user()
     deadline = time.monotonic() + max(1.0, min(timeout, CHANGES_WAIT_MAX_SECONDS))
+    current_since = since
 
-    def read() -> dict[str, Any]:
+    def read(cursor: int) -> dict[str, Any]:
         with database() as connection:
-            return _changes_payload(connection, user, since)
+            return _changes_payload(connection, user, cursor)
+
+    def has_visible_changes(payload: dict[str, Any]) -> bool:
+        if payload.get("reset") or payload.get("shelf") is not None:
+            return True
+        if payload.get("documents") or payload.get("pages") or payload.get("conversations"):
+            return True
+        return any((payload.get("removed") or {}).values())
 
     while True:
-        payload = await run_in_threadpool(read)
-        if payload.get("reset") or payload.get("cursor") != str(since):
+        payload = await run_in_threadpool(read, current_since)
+        if has_visible_changes(payload):
             return payload
         if time.monotonic() >= deadline:
             return payload
         if await request.is_disconnected():
             return payload
+        # 其他用户的变更只推进游标，不唤醒本次长轮询，避免多用户互相拖高请求频率。
+        try:
+            current_since = max(current_since, int(payload.get("cursor") or current_since))
+        except (TypeError, ValueError):
+            pass
         await asyncio.sleep(CHANGES_WAIT_POLL_SECONDS)
 
 
@@ -3461,8 +3556,19 @@ def embedding_health() -> dict[str, Any]:
 @app.post("/api/retrieval/query")
 def query_retrieval(payload: RetrievalRequest) -> dict[str, Any]:
     user = current_user()
-    with database() as connection:
-        return retrieval.retrieve(connection, user, payload, _embedding_client)
+    try:
+        with database() as connection:
+            return retrieval.retrieve(connection, user, payload, _embedding_client)
+    except Exception:
+        if payload.progressKey:
+            set_progress(payload.progressKey, 0, status="failed", stage="失败", message="材料检索失败，请稍后重试。")
+        raise
+
+
+@app.get("/api/retrieval/progress/{key}")
+def retrieval_progress(key: str) -> dict[str, Any]:
+    current_user()
+    return read_progress(key)
 
 
 @app.post("/api/retrieval/validate")

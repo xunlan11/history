@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left, bisect_right
+from functools import lru_cache
 import unicodedata
 
 
@@ -13,6 +14,43 @@ def occurrences(text: str, query: str) -> list[tuple[int, int]]:
         ranges.append((position, position + len(query)))
         position = text.find(query, position + 1)
     return ranges
+
+
+_NON_BMP = re.compile("[\U00010000-\U0010ffff]")
+_LITERAL_TRANSLATION: dict[int, str | None] | None = None
+
+
+def _literal_translation() -> dict[int, str | None]:
+    """空白与标点删除、其余字符小写化。BMP 部分一次建表后由 str.translate 在 C 层处理。"""
+    global _LITERAL_TRANSLATION
+    if _LITERAL_TRANSLATION is None:
+        table: dict[int, str | None] = {}
+        for code in range(0x10000):
+            point = chr(code)
+            if not point.isalnum() and (point.isspace() or unicodedata.category(point).startswith("P")):
+                table[code] = None
+            else:
+                folded = point.lower()
+                if folded != point:
+                    table[code] = folded
+        _LITERAL_TRANSLATION = table
+    return _LITERAL_TRANSLATION
+
+
+def normalize_literal_value(text: str) -> str:
+    table = _literal_translation()
+    if _NON_BMP.search(text):
+        extra: dict[int, str | None] = {}
+        for point in set(_NON_BMP.findall(text)):
+            if not point.isalnum() and (point.isspace() or unicodedata.category(point).startswith("P")):
+                extra[ord(point)] = None
+            else:
+                folded = point.lower()
+                if folded != point:
+                    extra[ord(point)] = folded
+        if extra:
+            return text.translate({**table, **extra})
+    return text.translate(table)
 
 
 def normalize_literal(text: str) -> tuple[str, list[int], list[int]]:
@@ -40,9 +78,8 @@ def _latin_or_number(point: str) -> bool:
     return bool(point) and (unicodedata.category(point).startswith("N") or "LATIN" in unicodedata.name(point, ""))
 
 
-def literal_match_ranges(text: str, query: str) -> list[dict]:
-    exact = occurrences(text, query)
-    value, starts, ends = normalize_literal(text)
+@lru_cache(maxsize=64)
+def _literal_query_info(query: str) -> tuple[tuple[tuple[str, bool], ...], tuple[str, ...]]:
     needle = normalize_literal(query)[0]
     terms = {needle} if needle else set()
     run = ""
@@ -55,15 +92,35 @@ def literal_match_ranges(text: str, query: str) -> list[dict]:
     for word in re.findall(r"[^\W_]+", query.lower()):
         if not any(_han(point) for point in word):
             terms.add(word)
+    han_anchors = tuple({point for point in needle if _han(point)})
+    return tuple((term, all(_latin_or_number(point) for point in term)) for term in terms if term), han_anchors
+
+
+def literal_match_ranges(text: str, query: str) -> list[dict]:
+    exact = occurrences(text, query)
+    terms, han_anchors = _literal_query_info(query)
+    if len(query) == 1 and _han(query):
+        # 单汉字查询不需要标点/大小写归一化，命中就是原文出现的位置。
+        return [{"start": start, "end": end, "level": "exact"} for start, end in exact]
+    if han_anchors and not any(point in text for point in han_anchors):
+        # 归一化只会删除字符或小写字母，不会凭空产生汉字；没有任何汉字锚点时不会命中。
+        return []
+    candidate_terms: list[tuple[str, bool]] = []
+    value = ""
+    if terms and text:
+        value = normalize_literal_value(text)
+        candidate_terms = [(term, whole_word) for term, whole_word in terms if term in value]
     partial = []
-    for term in terms:
-        whole_word = all(_latin_or_number(point) for point in term)
-        for first, last in occurrences(value, term):
-            start, end = starts[first], ends[last - 1]
-            if whole_word and (_latin_or_number(text[start - 1] if start else "") or _latin_or_number(text[end:end + 1])):
-                continue
-            if not any(first < end and last > start for first, last in exact):
-                partial.append((start, end))
+    if candidate_terms:
+        # 只有确实存在词项命中时才需要逐个字符的偏移映射。
+        _, starts, ends = normalize_literal(text)
+        for term, whole_word in candidate_terms:
+            for first, last in occurrences(value, term):
+                start, end = starts[first], ends[last - 1]
+                if whole_word and (_latin_or_number(text[start - 1] if start else "") or _latin_or_number(text[end:end + 1])):
+                    continue
+                if not any(exact_start < end and exact_end > start for exact_start, exact_end in exact):
+                    partial.append((start, end))
     merged = []
     for start, end in sorted(partial, key=lambda item: (item[0], -item[1])):
         if merged and start < merged[-1][1]:
@@ -96,9 +153,12 @@ def sentence_excerpt(text: str, start: int, end: int, boundaries: list[int] | No
 
 def match_text(text: str, query: str, boundaries: list[int] | None = None) -> list[dict]:
     """Return every literal location, bounded model context and complete sentences."""
+    raw = literal_match_ranges(text, query)
+    if not raw:
+        return []
     boundaries = boundaries if boundaries is not None else sentence_boundaries(text)
     matches = []
-    for match in literal_match_ranges(text, query):
+    for match in raw:
         start, end = max(0, match["start"] - 160), min(len(text), match["end"] + 240)
         matches.append({
             "level": match["level"], "matchStart": match["start"], "matchEnd": match["end"],

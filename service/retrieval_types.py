@@ -82,6 +82,7 @@ class RetrievalRequest(BaseModel):
     textPolicy: TextPolicy = "primary"
     attachments: list[AttachmentSource] = Field(default_factory=list, max_length=12)
     limit: int | None = Field(default=None, ge=1, le=40)
+    progressKey: str = Field(default="", max_length=120)
 
     @model_validator(mode="after")
     def reader_scope(self):

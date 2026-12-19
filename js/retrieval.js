@@ -1,19 +1,49 @@
 /* 共享检索与 Unicode 来源锚点。在 core/auth 之后加载。 */
 const RETRIEVAL_LEVEL_LABELS = { exact: "严格匹配", partial: "部分匹配", semantic: "嵌入匹配" };
 
+const RETRIEVAL_TIMEOUT_MS = 120000;
+
 async function retrievalJson(path, body) {
-  const response = await fetch(endpoint("/data/api/retrieval/" + path), {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(typeof result.detail === "string" ? result.detail : `材料检索失败（${response.status}）`);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), RETRIEVAL_TIMEOUT_MS);
+  try {
+    const response = await fetch(endpoint("/data/api/retrieval/" + path), {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const result = await response.json().catch((error) => {
+      if (error?.name === "AbortError") throw error;
+      return {};
+    });
+    if (!response.ok) {
+      throw new Error(typeof result.detail === "string" ? result.detail : `材料检索失败（${response.status}）`);
+    }
+    return result;
+  } catch (error) {
+    if (error?.name === "AbortError") throw new Error("材料检索超时，请稍后重试。");
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
   }
-  return result;
 }
 
 function fetchRetrievalEvidence(request) {
   return retrievalJson("query", request);
+}
+
+async function fetchRetrievalProgress(key) {
+  if (!key) return null;
+  try {
+    const response = await fetch(
+      endpoint("/data/api/retrieval/progress/" + encodeURIComponent(key)),
+      { cache: "no-store" },
+    );
+    if (!response.ok) return null;
+    return await response.json();
+  } catch {
+    // 进度只是辅助提示，读取失败不影响检索本身。
+    return null;
+  }
 }
 
 async function validateFrozenEvidence(request) {

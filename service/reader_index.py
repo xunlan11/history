@@ -7,6 +7,7 @@ import logging
 import math
 import re
 import unicodedata
+from contextlib import contextmanager
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -233,43 +234,49 @@ def _line_region(line, start, end, char_boxes=None):
     return {"lineId": line["id"], "bbox": cropped, "polygon": cropped_polygon}, True
 
 
-def pdf_line_char_boxes(pdf_path: Any, page_number: Any, lines: list[dict[str, Any]], *,
-                        source_text: str, image_width: Any) -> dict[str, list[list[float]]]:
-    """从 PDF 文字层取每个字符的真实位置，换算成页面图像坐标。
-
-    只有电子版（带文字层）的 PDF 才有：OCR 只能给出整行的多边形，行里混排数字/字母时
-    按比例切会失准；文字层则能精确到字符。扫描件、页序错位、坐标对不上时一律返回空字典，
-    调用方用整行/等宽比例兜底。
-    """
-    if not pdf_path or not page_number or not lines or not _dimension(image_width):
-        return {}
+@contextmanager
+def open_pdf_document(pdf_path: Any):
+    """批量处理同一 PDF 时共用打开的文档句柄；打不开时给出 None。"""
+    if not pdf_path:
+        yield None
+        return
     try:
         import pymupdf as fitz
     except ImportError:  # 数据端未装 PyMuPDF 时只是没有字级精度，不影响索引。
-        return {}
+        yield None
+        return
     try:
-        with fitz.open(str(pdf_path)) as document:
-            number = int(page_number)
-            if number < 1 or number > document.page_count:
-                return {}
-            pdf_page = document[number - 1]
-            page_width = float(pdf_page.rect.width or 0)
-            raw_chars: list[tuple[str, float, float, float, float]] = []
-            for block in pdf_page.get_text("rawdict").get("blocks") or []:
-                if block.get("type") != 0:
-                    continue
-                for text_line in block.get("lines") or []:
-                    for span in text_line.get("spans") or []:
-                        for char in span.get("chars") or []:
-                            char_text = str(char.get("c") or "")
-                            char_box = char.get("bbox")
-                            if not char_text.strip() or not char_box or len(char_box) != 4:
-                                continue
-                            raw_chars.append((char_text, float(char_box[0]), float(char_box[1]),
-                                              float(char_box[2]), float(char_box[3])))
-    except Exception:  # 损坏/加密/非 PDF：返回空字典。
-        logger.debug("Cannot read PDF text layer for %s page %s", pdf_path, page_number, exc_info=True)
+        document = fitz.open(str(pdf_path))
+    except Exception:
+        logger.debug("Cannot open PDF %s", pdf_path, exc_info=True)
+        yield None
+        return
+    try:
+        yield document
+    finally:
+        document.close()
+
+
+def _pdf_line_char_boxes(document: Any, page_number: Any, lines: list[dict[str, Any]], *,
+                         source_text: str, image_width: Any) -> dict[str, list[list[float]]]:
+    number = int(page_number)
+    if number < 1 or number > document.page_count:
         return {}
+    pdf_page = document[number - 1]
+    page_width = float(pdf_page.rect.width or 0)
+    raw_chars: list[tuple[str, float, float, float, float]] = []
+    for block in pdf_page.get_text("rawdict").get("blocks") or []:
+        if block.get("type") != 0:
+            continue
+        for text_line in block.get("lines") or []:
+            for span in text_line.get("spans") or []:
+                for char in span.get("chars") or []:
+                    char_text = str(char.get("c") or "")
+                    char_box = char.get("bbox")
+                    if not char_text.strip() or not char_box or len(char_box) != 4:
+                        continue
+                    raw_chars.append((char_text, float(char_box[0]), float(char_box[1]),
+                                      float(char_box[2]), float(char_box[3])))
     if not raw_chars or not math.isfinite(page_width) or page_width <= 0:
         return {}
     scale = float(image_width) / page_width
@@ -312,6 +319,30 @@ def pdf_line_char_boxes(pdf_path: Any, page_number: Any, lines: list[dict[str, A
             if spans and spans[-1][1] - spans[0][0] >= (box[2] - box[0]) * 0.4:
                 boxes_by_line[line["id"]] = spans
     return boxes_by_line
+
+
+def pdf_line_char_boxes(pdf_path: Any, page_number: Any, lines: list[dict[str, Any]], *,
+                        source_text: str, image_width: Any,
+                        pdf_document: Any = None) -> dict[str, list[list[float]]]:
+    """从 PDF 文字层取每个字符的真实位置，换算成页面图像坐标。
+
+    只有电子版（带文字层）的 PDF 才有：OCR 只能给出整行的多边形，行里混排数字/字母时
+    按比例切会失准；文字层则能精确到字符。扫描件、页序错位、坐标对不上时一律返回空字典，
+    调用方用整行/等宽比例兜底。`pdf_document` 可由批量调用方传入复用的已打开文档。
+    """
+    if (pdf_document is None and not pdf_path) or not page_number or not lines or not _dimension(image_width):
+        return {}
+    try:
+        if pdf_document is not None:
+            return _pdf_line_char_boxes(pdf_document, page_number, lines,
+                                        source_text=source_text, image_width=image_width)
+        import pymupdf as fitz
+        with fitz.open(str(pdf_path)) as document:
+            return _pdf_line_char_boxes(document, page_number, lines,
+                                        source_text=source_text, image_width=image_width)
+    except Exception:  # 损坏/加密/非 PDF：返回空字典。
+        logger.debug("Cannot read PDF text layer for %s page %s", pdf_path, page_number, exc_info=True)
+        return {}
 
 
 def build_reader_index(*, layout: dict[str, Any], source_text: str,
@@ -461,7 +492,7 @@ def _stored_index_version(payload: str) -> int:
         return 0
 
 
-def reconcile_reader_index(connection, document_id, page, timestamp, *, source_pdf=None):
+def reconcile_reader_index(connection, document_id, page, timestamp, *, source_pdf=None, pdf_document=None):
     row = connection.execute("SELECT * FROM page_reader_indexes WHERE page_id=? AND document_id=?",
                              (page["id"], document_id)).fetchone()
     if not row:
@@ -490,7 +521,8 @@ def reconcile_reader_index(connection, document_id, page, timestamp, *, source_p
                 raise ValueError("OCR 未提供有效的图片尺寸或文字行坐标")
             char_boxes = pdf_line_char_boxes(source_pdf, page.get("pageNumber"), layout.get("lines") or [],
                                              source_text=page.get("ocrText") or "",
-                                             image_width=layout.get("imageWidth"))
+                                             image_width=layout.get("imageWidth"),
+                                             pdf_document=pdf_document)
             index = build_index_payload(layout=layout, page=page,
                                         source_revision=revision, displayed_text=displayed,
                                         char_boxes=char_boxes)

@@ -391,7 +391,10 @@ chatTitleInput?.addEventListener("blur", (event) => {
 
 newConversationButton?.addEventListener("click", () => {
   const currentConversation = getSelectedConversation();
-  if (currentConversation && !(currentConversation.turns || []).length) {
+  const busy = currentConversation && typeof conversationTurnRequests !== "undefined" &&
+    conversationTurnRequests.has(currentConversation.id);
+  if (currentConversation && !(currentConversation.turns || []).length && !busy && !currentConversation.locked) {
+    searchInput?.focus();
     return;
   }
   conversationShareEditingId = "";

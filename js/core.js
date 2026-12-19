@@ -596,24 +596,34 @@ function persist() {
 }
 
 // 大文献正文全部驻留内存时可达几十 MB，整库序列化既卡主线程又会超出配额：
-// 页数超过阈值就只缓存索引，正文下次打开文献时按页拉取。
+// 页数超过阈值就只缓存索引；超过 localStorage 能承载的规模时直接不缓存。
 const DOCUMENT_CACHE_FULL_PAGE_LIMIT = 400;
+const DOCUMENT_CACHE_INDEX_PAGE_LIMIT = 2000;
+
+function documentCacheEntries(indexOnly) {
+  return documents.map((item) => (indexOnly
+    ? { ...item, __pagesLoaded: false, pages: (item.pages || []).map(pageIndexOnly) }
+    : item));
+}
 
 function persistDocumentsCache() {
   const totalPages = documents.reduce((total, item) => total + (item.pages?.length || 0), 0);
+  if (totalPages > DOCUMENT_CACHE_INDEX_PAGE_LIMIT) {
+    // 整个库的页索引已超出 localStorage 配额，写进去只会白白卡住主线程。
+    localStorage.removeItem(STORAGE_KEY);
+    return;
+  }
+  const indexOnly = totalPages > DOCUMENT_CACHE_FULL_PAGE_LIMIT;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(totalPages > DOCUMENT_CACHE_FULL_PAGE_LIMIT
-      ? documents.map((item) => ({ ...item, __pagesLoaded: false, pages: item.pages.map(pageIndexOnly) }))
-      : documents));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(documentCacheEntries(indexOnly)));
   } catch (error) {
     // 配额不足时只存索引，正文在下次打开文献时按需重新获取。
+    if (indexOnly) {
+      localStorage.removeItem(STORAGE_KEY);
+      return;
+    }
     try {
-      const indexOnly = documents.map((item) => ({
-        ...item,
-        __pagesLoaded: false,
-        pages: item.pages.map(pageIndexOnly),
-      }));
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(indexOnly));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(documentCacheEntries(true)));
     } catch (fallbackError) {
       localStorage.removeItem(STORAGE_KEY);
     }
@@ -623,6 +633,7 @@ function persistDocumentsCache() {
 function pageIndexOnly(page) {
   const {
     ocrText, normalizedText, punctuationDraftText, punctuatedText, visuals,
+    outlineItems, punctuationDraftOutline, ocr,
     ...rest
   } = page;
   const text = punctuatedText || ocrText || "";
@@ -646,9 +657,49 @@ function persistConversations() {
   scheduleServerPush();
 }
 
+// 对话里保存着检索证据，长对话可达数 MB；缓存只用于首屏占位，超出配额时裁掉旧证据再存。
+const CONVERSATION_CACHE_EVIDENCE_LIMIT = 40;
+
+function compactConversationForCache(item) {
+  return {
+    ...item,
+    turns: (item.turns || []).map((turn) => {
+      if (!turn?.request?.body || !Array.isArray(turn.request.body.evidence)) return turn;
+      if (turn.request.body.evidence.length <= CONVERSATION_CACHE_EVIDENCE_LIMIT) return turn;
+      return {
+        ...turn,
+        request: {
+          ...turn.request,
+          body: {
+            ...turn.request.body,
+            evidence: turn.request.body.evidence.slice(0, CONVERSATION_CACHE_EVIDENCE_LIMIT),
+          },
+        },
+      };
+    }),
+  };
+}
+
 function persistConversationsCache() {
   const storageKey = getConversationStorageKey();
-  if (storageKey) localStorage.setItem(storageKey, JSON.stringify(conversations));
+  if (!storageKey) return;
+  const needsCompact = conversations.some((item) => (item.turns || [])
+    .some((turn) => (turn?.request?.body?.evidence?.length || 0) > CONVERSATION_CACHE_EVIDENCE_LIMIT));
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(
+      needsCompact ? conversations.map(compactConversationForCache) : conversations,
+    ));
+  } catch (error) {
+    if (!needsCompact) {
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(conversations.map(compactConversationForCache)));
+        return;
+      } catch (fallbackError) {
+        // 继续走下面的兜底清理。
+      }
+    }
+    localStorage.removeItem(storageKey);
+  }
 }
 
 function cacheCurrentState() {
@@ -1560,9 +1611,13 @@ async function pushServerSnapshot() {
 
   const pushedRevision = syncRevision;
   // 整库快照只提交文献与对话；书架另走 PUT /api/shelf，避免一次快照推送把书架改成某个页面的快照版本。
+  // 页索引未加载正文的文献不随快照上传页列表（服务端按 __pagesLoaded=false 跳过页写入）。
+  const pushedDocuments = documents.map((item) => (
+    item && item.__pagesLoaded === false ? { ...item, pages: [] } : item
+  ));
   const payload = {
     schemaVersion: DATA_SCHEMA_VERSION,
-    documents,
+    documents: pushedDocuments,
     conversations,
     deletedDocumentIds: Array.from(deletedDocumentIds),
     deletedConversationIds: Array.from(deletedConversationIds),
@@ -1854,14 +1909,13 @@ function createConversation(title = "新对话", mode = "chat") {
   return conversation;
 }
 
-function upsertConversationFromPrompt(prompt, mode) {
-  const conversation = getSelectedConversation() || createConversation(prompt || "新对话", mode);
+function upsertConversationFromPrompt(prompt, mode, target = getSelectedConversation()) {
+  const conversation = target || createConversation(prompt || "新对话", mode);
   if (!conversation.turns?.length) conversation.title = prompt || "新对话";
   conversation.mode = mode;
   conversation.locked = true;
   conversation.updatedAt = new Date().toISOString();
   conversations = [conversation, ...conversations.filter((item) => item.id !== conversation.id)];
-  selectedConversationId = conversation.id;
   persistConversations();
   return conversation;
 }
@@ -1947,6 +2001,7 @@ function deleteConversation(id) {
     return;
   }
 
+  if (typeof conversationTurnRequests !== "undefined") conversationTurnRequests.delete(id);
   conversations.splice(index, 1);
   deletedConversationIds.add(id);
 

@@ -17,6 +17,7 @@ import threading
 import time
 import unicodedata
 import uuid
+from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from urllib import error, request
@@ -284,7 +285,7 @@ class HttpServices:
         raise ProcessingFailure(f"未知阶段：{operation}")
 
 
-def preserve_server_fields(connection, document):
+def preserve_server_fields(connection, document, *, include_pages=True):
     """整库 push 落库前的服务端权威字段合并。
 
     页正文与页结构只由服务端维护（人工整理文本走
@@ -295,10 +296,11 @@ def preserve_server_fields(connection, document):
     if not row:
         return document
     stored = json.loads(row["payload"])
-    # 页正文以 document_pages 为准，payload 里不内嵌 pages。
-    stored["pages"] = [json.loads(page["payload"]) for page in connection.execute(
-        "SELECT payload FROM document_pages WHERE document_id=? AND deleted_at IS NULL ORDER BY page_number",
-        (document["id"],))]
+    if include_pages:
+        # 页正文以 document_pages 为准，payload 里不内嵌 pages。
+        stored["pages"] = [json.loads(page["payload"]) for page in connection.execute(
+            "SELECT payload FROM document_pages WHERE document_id=? AND deleted_at IS NULL ORDER BY page_number",
+            (document["id"],))]
     job = connection.execute("SELECT * FROM processing_jobs WHERE document_id=?", (document["id"],)).fetchone()
     if job:
         current_revision = (stored.get("processingTask") or {}).get("revision", 0)
@@ -316,6 +318,9 @@ def preserve_server_fields(connection, document):
         document["processingMode"] = job["mode"]
         # job 是 sqlite3.Row（没有 .get），列名直接取；chunk_size 由建表 DDL 定义。
         document["processingChunkSize"] = normalize_chunk_size(job["chunk_size"])
+    if not include_pages:
+        document.pop("pages", None)
+        return document
     incoming = {page.get("id"): page for page in document.get("pages") or []}
     pages = []
     for page in stored.get("pages", []):
@@ -365,8 +370,11 @@ def save_job_state(data, connection, job, doc, cp, page_ids=None, *, preserve_ma
     if preserve_manual:
         preserve_manual_page_text(connection, doc["id"], touched)
     source_pdf = data.document_source_pdf(connection, doc["id"])
-    for page in touched:
-        reader_index.reconcile_reader_index(connection, doc["id"], page, stamp, source_pdf=source_pdf)
+    if touched:
+        with reader_index.open_pdf_document(source_pdf) as pdf_document:
+            for page in touched:
+                reader_index.reconcile_reader_index(connection, doc["id"], page, stamp,
+                                                    source_pdf=source_pdf, pdf_document=pdf_document)
     connection.execute("UPDATE documents SET payload=?, updated_at=?, version=version+1 WHERE id=? AND deleted_at IS NULL",
                        (data.document_payload(doc), stamp, doc["id"]))
     data.record_change(connection, "document", doc["id"], timestamp=stamp)
@@ -818,6 +826,22 @@ class Scheduler:
         # 等候重试期间不必每轮都载入整本文献。
         if job["retry_at"] > self.clock():
             return
+        # 在飞的阶段已占满可启动的位置时，本轮不可能再派新页，跳过整本页解析。
+        if len(self.running) >= STAGE_WORKERS:
+            return
+        running_ops = [entry[2] for entry in self.running.values() if entry[1] == job["document_id"]]
+        if running_ops:
+            if job["mode"] == "serial":
+                return
+            if job["mode"] == "parallel":
+                busy_stages = set(running_ops)
+                if all(stage in busy_stages or (stage == "ocr" and "render" in busy_stages)
+                       for stage in PROCESSING_STAGES):
+                    return
+            else:
+                busy_stages = Counter(("ocr" if operation == "render" else operation) for operation in running_ops)
+                if all(busy_stages[stage] >= STAGE_LANES for stage in PROCESSING_STAGES):
+                    return
         with self.data.database() as connection:
             loaded = self._load(connection, job["document_id"])
         if not loaded:

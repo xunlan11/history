@@ -22,6 +22,7 @@ from service.retrieval_types import (
     CHUNKER_VERSION, Chunk, RetrievalRequest, SourceText, TextPolicy,
     parse_visual_source_layer, visual_source_layer,
 )
+from service.task_progress import set_progress
 from service.variant import to_simplified
 from service.match import match_text, sentence_boundaries, sentence_excerpt
 
@@ -132,6 +133,8 @@ def ensure_schema(connection: sqlite3.Connection) -> None:
       UNIQUE(page_id, source_layer, source_hash, model_fingerprint));
     CREATE INDEX IF NOT EXISTS idx_semantic_chunks_source
       ON semantic_chunks(page_id, source_layer, source_hash);
+    CREATE INDEX IF NOT EXISTS idx_semantic_sources_document
+      ON semantic_sources(document_id);
     CREATE INDEX IF NOT EXISTS idx_semantic_vectors_model
       ON semantic_vectors(model_fingerprint, chunk_id);
     CREATE INDEX IF NOT EXISTS idx_semantic_jobs_ready
@@ -287,6 +290,20 @@ def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client
     full_mode = request.mode in {"search", "chat", "reader"}
     literal_hits, literal_ranges = [], {}
     scope, params = _scope(user, request.documentIds)
+    progress_key = (request.progressKey or "").strip()
+
+    def report_progress(percent: int, stage: str = "", message: str = "", *, status: str = "running") -> None:
+        if progress_key:
+            set_progress(progress_key, percent, status=status, stage=stage, message=message)
+
+    report_progress(2, "准备检索", "正在确定检索范围…")
+    total_pages = 0
+    if progress_key:
+        total_pages = connection.execute(
+            f"SELECT count(*) FROM document_pages p JOIN documents d ON d.id=p.document_id WHERE {scope}",
+            params,
+        ).fetchone()[0] or 0
+        report_progress(5, "扫描正文", f"已扫描 0/{total_pages} 页")
     metadata_by_document = {}
     for row in connection.execute(f"""SELECT d.id,d.payload FROM documents d WHERE EXISTS
       (SELECT 1 FROM document_pages p WHERE p.document_id=d.id AND {scope})""", params):
@@ -299,7 +316,60 @@ def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client
     vector_sources = set()
     page_sources_expected = {}
     expected_counts = Counter()
-    for row in rows:
+    warnings: list[str] = []
+    semantic_error = ""
+    fingerprint = None
+    vector_top = []
+    indexed_counts = Counter()
+    active = semantic_enabled()
+    semantic_ready = False
+    semantic_attempted = False
+    semantic_identity = None
+    query_vector = None
+    minimum = DEFAULT_MIN_COSINE
+    has_sources = False
+    boundaries_cache: dict[tuple[str, str], list[int]] = {}
+
+    def prepare_semantic() -> None:
+        nonlocal semantic_ready, semantic_attempted, semantic_error, fingerprint
+        nonlocal semantic_identity, query_vector, minimum
+        if semantic_attempted:
+            return
+        semantic_attempted = True
+        if not active:
+            return
+        report_progress(6, "准备语义检索", "正在连接嵌入模型…")
+        try:
+            identity = embedding_client.describe()
+            fingerprint = identity.fingerprint
+            semantic_identity = identity
+            query_vector = np.asarray(embedding_client.embed_query(request.query, identity), dtype=np.float32)
+            if embedding_client.describe().fingerprint != fingerprint:
+                raise EmbeddingError("嵌入模型已变化，暂时使用字面检索")
+            if len(query_vector) != identity.dimensions or not np.isfinite(query_vector).all() or np.linalg.norm(query_vector) == 0:
+                raise EmbeddingError("查询嵌入维数或数值无效")
+            query_vector /= np.linalg.norm(query_vector)
+            minimum = float(os.getenv("SEMANTIC_MIN_COSINE", str(DEFAULT_MIN_COSINE)))
+            if not -1 <= minimum <= 1:
+                raise EmbeddingError("SEMANTIC_MIN_COSINE 必须在 -1 到 1 之间")
+            semantic_ready = True
+        except (EmbeddingError, ValueError) as exc:
+            semantic_error = str(exc)
+            vector_top.clear()
+            logger.warning("Semantic retrieval unavailable: %s", exc)
+            warnings.append("语义检索暂不可用，已使用字面检索")
+
+    if not active:
+        warnings.append("语义索引未启用，已使用字面检索")
+
+    last_progress = 5
+    for page_index, row in enumerate(rows, 1):
+        if progress_key and total_pages:
+            scanned = min(page_index, total_pages)
+            percent = 5 + int(70 * scanned / total_pages)
+            if percent != last_progress:
+                last_progress = percent
+                report_progress(percent, "扫描正文", f"已扫描 {scanned}/{total_pages} 页")
         page, metadata = json.loads(row["payload"]), metadata_by_document[row["document_id"]]
         page["id"] = row["id"]
         primary = select_page_source(page, request.textPolicy, row["document_id"])
@@ -314,6 +384,8 @@ def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client
                 sources[primary.sourceLayer] = primary
         if request.textPolicy == "processed":
             sources.pop("ocrText", None)
+        if sources:
+            has_sources = True
         if full_mode:
             # 同一页正文往往同时存有原始 OCR、校对、标点等多个层，逐层命中会把同一段
             # 原文重复展示两三次（实测页 3：ocrText 与 punctuatedText 各命中同一句）。
@@ -323,10 +395,7 @@ def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client
             # 语义切片。
             if primary is not None:
                 sources = {primary.sourceLayer: primary, **sources}
-            layer_boundaries = {source.sourceLayer: sentence_boundaries(source.text)
-                                for source in sources.values()}
-            layer_matches = {source.sourceLayer: match_text(source.text, request.query,
-                                                            layer_boundaries[source.sourceLayer])
+            layer_matches = {source.sourceLayer: match_text(source.text, request.query)
                              for source in sources.values()}
             for source in sources.values():
                 literal_ranges[(source.pageId, source.sourceLayer)] = layer_matches[source.sourceLayer]
@@ -350,12 +419,36 @@ def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client
                                   source.pageId, source.sourceLayer, source.sourceHash,
                                   match["start"], match["end"], match["text"], ordinal)
                     literal_hits.append(_evidence(chunk, row, metadata) | match)
+        if sources and active and not semantic_attempted:
+            prepare_semantic()
+        # 全量命中模式下，只有嵌入可用时才需要语义候选切片；嵌入不可用时直接跳过按页
+        # 读取切片、句子边界等大量纯字面模式用不到的工作。
+        chunks_needed = not full_mode or semantic_ready
         metadata_text = "\n".join(str(metadata.get(k) or "") for k in ("title", "author", "year", "publisher", "tags", "fileName"))
         metadata_score = 0.0 if reader_mode else 0.3 * literal_score(metadata_text, request.query)
+        if not chunks_needed:
+            continue
+        # 一页一次取回所有层的已存切片，避免按层重复查询。
+        stored_by_source: dict[tuple[str, str], list[Chunk]] = {}
+        for chunk_row in connection.execute(
+            "SELECT chunk_id,document_id,page_id,source_layer,source_hash,ordinal,start,end,text "
+            "FROM semantic_chunks WHERE page_id=? ORDER BY source_layer,source_hash,ordinal",
+            (row["id"],),
+        ):
+            stored_by_source.setdefault((chunk_row["source_layer"], chunk_row["source_hash"]), []).append(
+                Chunk(chunk_row["chunk_id"], chunk_row["document_id"], chunk_row["page_id"],
+                      chunk_row["source_layer"], chunk_row["source_hash"], chunk_row["start"],
+                      chunk_row["end"], chunk_row["text"], chunk_row["ordinal"])
+            )
         for source in sources.values():
-            boundaries = layer_boundaries[source.sourceLayer] if full_mode else None
-            stored = connection.execute("SELECT * FROM semantic_chunks WHERE page_id=? AND source_layer=? AND source_hash=? ORDER BY ordinal", (row["id"], source.sourceLayer, source.sourceHash)).fetchall()
-            chunks = stored or chunk_source(source)
+            boundaries = None
+            if full_mode:
+                cache_key = (row["id"], source.sourceLayer)
+                boundaries = boundaries_cache.get(cache_key)
+                if boundaries is None:
+                    boundaries = sentence_boundaries(source.text)
+                    boundaries_cache[cache_key] = boundaries
+            chunks = stored_by_source.get((source.sourceLayer, source.sourceHash)) or chunk_source(source)
             for chunk in chunks:
                 hit = _evidence(chunk, row, metadata)
                 if full_mode:
@@ -364,25 +457,10 @@ def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client
                 candidates[hit["chunkId"]] = hit
                 if primary is not None and hit["sourceLayer"] == primary.sourceLayer and hit["sourceHash"] == primary.sourceHash:
                     expected_counts[row["id"]] += 1
-    warnings = []
-    semantic_error = ""
-    fingerprint = None
-    vector_top = []
-    indexed_counts = Counter()
-    active = semantic_enabled()
-    if candidates and active:
+    if semantic_ready:
+        report_progress(76, "语义检索", "正在匹配语义切片…")
         try:
-            identity = embedding_client.describe()
-            fingerprint = identity.fingerprint
-            query = np.asarray(embedding_client.embed_query(request.query), dtype=np.float32)
-            if embedding_client.describe().fingerprint != fingerprint:
-                raise EmbeddingError("嵌入模型已变化，暂时使用字面检索")
-            if len(query) != identity.dimensions or not np.isfinite(query).all() or np.linalg.norm(query) == 0:
-                raise EmbeddingError("查询嵌入维数或数值无效")
-            query /= np.linalg.norm(query)
-            minimum = float(os.getenv("SEMANTIC_MIN_COSINE", str(DEFAULT_MIN_COSINE)))
-            if not -1 <= minimum <= 1:
-                raise EmbeddingError("SEMANTIC_MIN_COSINE 必须在 -1 到 1 之间")
+            identity = semantic_identity
             cursor = connection.execute(f"""SELECT c.chunk_id,c.page_id,c.source_layer,c.source_hash,v.vector,v.dimensions
               FROM semantic_vectors v JOIN semantic_chunks c ON c.chunk_id=v.chunk_id
               JOIN document_pages p ON p.id=c.page_id JOIN documents d ON d.id=p.document_id
@@ -398,7 +476,7 @@ def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client
                     valid.append((entry, vector))
                 if not valid:
                     continue
-                scores = np.stack([v for _, v in valid]) @ query
+                scores = np.stack([v for _, v in valid]) @ query_vector
                 for (entry, _), score in zip(valid, scores):
                     indexed_counts[entry["page_id"]] += 1
                     if float(score) <= minimum:
@@ -415,8 +493,9 @@ def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client
             vector_top.clear()
             logger.warning("Semantic retrieval unavailable: %s", exc)
             warnings.append("语义检索暂不可用，已使用字面检索")
-    if not active:
-        warnings.append("语义索引未启用，已使用字面检索")
+    else:
+        report_progress(80, "整理结果", "正在汇总命中结果…")
+    report_progress(94, "整理结果", "正在排序与校验命中结果…")
     literal_top = sorted((h for h in candidates.values() if h["literalScore"] > 0), key=lambda h: (-h["literalScore"], h["chunkId"]))[:60]
     rankings = {}
     for kind, ids in (("literal", [h["chunkId"] for h in literal_top]), ("semantic", [cid for _, cid in sorted(vector_top, reverse=True)])):
@@ -446,7 +525,14 @@ def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client
         levels = {"exact": 0, "partial": 1, "semantic": 2}
         hits = sorted(literal_hits + hits, key=lambda hit: (levels[hit["level"]], -hit["score"],
                       hit["documentId"], hit["pageNumber"], hit.get("matchStart", hit["start"]), hit["chunkId"]))
-    if not hits and candidates and not reader_mode:
+        try:
+            full_limit = int(os.getenv("RETRIEVAL_FULL_HIT_LIMIT", "300"))
+        except ValueError:
+            full_limit = 300
+        if full_limit > 0 and len(hits) > full_limit:
+            hits = hits[:full_limit]
+            warnings.append(f"匹配结果较多，仅显示前 {full_limit} 条，请缩小检索范围")
+    if not hits and (candidates or has_sources) and not reader_mode:
         # 有材料但无一条过相关下限：明确告知，避免下游把“没检索到”当成“材料已用尽”。
         warnings.append(NO_RELEVANT_MATERIAL)
     if request.mode == "chronicle":
@@ -493,6 +579,7 @@ def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client
         warnings.append(f"语义索引已完成 {indexed}/{total} 页；未完成页面仍参与字面检索")
     # 远程推理返回后重查：等待模型期间的编辑/删除/可见性变化，
     # 不能让刚检索到的材料变成过期证据。
+    report_progress(96, "校验材料", "正在核对命中材料是否仍有效…")
     current_hits = []
     for hit in hits:
         source = get_evidence(connection, user, hit)
@@ -511,6 +598,8 @@ def retrieve(connection, user: dict, request: RetrievalRequest, embedding_client
                     "documentId": attachment.id, "pageId": "", "title": attachment.fileName,
                     "author": "当前对话上传文件（快速读取）", "year": "",
                 })
+    if progress_key:
+        set_progress(progress_key, 100, status="done", stage="完成", message=f"检索完成，命中 {len(hits)} 条")
     return {"hits": hits, "retrievalMode": "hybrid" if vector_top else "literal" if hits else "empty",
             "warnings": warnings, "semanticError": semantic_error, "modelFingerprint": fingerprint,
             "coverage": {"totalPages": total, "indexedPages": indexed, "pendingPages": max(0, total - indexed - len(failed_pages)), "failedPages": len(failed_pages)}}

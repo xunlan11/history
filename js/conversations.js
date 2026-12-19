@@ -924,7 +924,7 @@ function getConversationTurnHistory(conversation, beforeTurnId = "") {
   }));
 }
 
-async function captureConversationTurnRequest(conversation, mode, prompt, beforeTurnId = "", previousRequest = null) {
+async function captureConversationTurnRequest(conversation, mode, prompt, beforeTurnId = "", previousRequest = null, progressKey = "") {
   const report = getConversationContextReport(conversation);
   if (!previousRequest && report.error) throw new Error(report.error);
   // 在首个 await 之前固定 ID、策略、历史与附件。
@@ -946,7 +946,8 @@ async function captureConversationTurnRequest(conversation, mode, prompt, before
     : attachmentEvidence(prompt, conversation);
   const history = JSON.parse(JSON.stringify(getConversationTurnHistory(conversation, beforeTurnId)));
   const result = await fetchRetrievalEvidence({ query: prompt, mode, ...retrieval,
-    ...(fullMatches ? { attachments: attachmentSources } : {}) });
+    ...(fullMatches ? { attachments: attachmentSources } : {}),
+    ...(progressKey ? { progressKey } : {}) });
   const evidence = mergeRetrievalMaterials(result.hits.filter((hit) => hit.sourceType !== "conversation-file"),
     [...result.hits.filter((hit) => hit.sourceType === "conversation-file"), ...attachments]);
   const key = mode === "chat" ? "prompt" : mode === "search" ? "query" : "topic";
@@ -955,34 +956,98 @@ async function captureConversationTurnRequest(conversation, mode, prompt, before
     coverage: result.coverage, sourceDocumentIds: [...new Set(result.hits.filter((e) => e.sourceType === "document-page").map((e) => e.documentId))] };
 }
 
+function fillPreparingProgressNode(root, progress) {
+  if (!root) return;
+  const percent = Math.max(0, Math.min(100, Math.round(Number(progress?.percent) || 0)));
+  const stageNode = root.querySelector(".conversation-search-progress-stage");
+  const percentNode = root.querySelector(".conversation-search-progress-percent");
+  const trackNode = root.querySelector(".conversation-search-progress-track");
+  const fillNode = root.querySelector(".conversation-search-progress-fill");
+  const messageNode = root.querySelector(".conversation-search-progress-message");
+  if (stageNode) stageNode.textContent = progress?.stage || "正在检索材料";
+  if (percentNode) percentNode.textContent = `${percent}%`;
+  if (trackNode) trackNode.setAttribute("aria-valuenow", String(percent));
+  if (fillNode) fillNode.style.width = `${Math.max(percent, 4)}%`;
+  if (messageNode) messageNode.textContent = progress?.message || "正在扫描文献正文，请稍候…";
+}
+
+function updatePreparingProgress(conversationId, preparing) {
+  if (selectedConversationId !== conversationId) return;
+  const root = searchResults?.querySelector(".conversation-search-progress");
+  if (root) fillPreparingProgressNode(root, preparing.progress || {});
+}
+
+function startRetrievalProgress(progressKey, conversationId, preparing) {
+  let stopped = false;
+  let polling = false;
+  const poll = async () => {
+    if (stopped || polling) return;
+    polling = true;
+    try {
+      const result = await fetchRetrievalProgress(progressKey);
+      if (stopped || !result || typeof result !== "object") return;
+      preparing.progress = {
+        percent: Math.max(0, Math.min(100, Number(result.percent) || 0)),
+        stage: typeof result.stage === "string" ? result.stage : "",
+        message: typeof result.message === "string" ? result.message : "",
+        status: typeof result.status === "string" ? result.status : "running",
+      };
+      updatePreparingProgress(conversationId, preparing);
+    } finally {
+      polling = false;
+    }
+  };
+  poll();
+  const timer = window.setInterval(poll, 300);
+  return () => {
+    stopped = true;
+    window.clearInterval(timer);
+  };
+}
+
 async function sendConversationTurn(mode) {
   const prompt = searchInput?.value.trim();
   if (!prompt) return;
-  let conversation = getSelectedConversation();
-  if (conversationTurnRequests.has(conversation?.id)) return;
-  mode = conversation?.locked ? conversation.mode : mode;
-  conversation = upsertConversationFromPrompt(prompt, mode);
+  const selected = getSelectedConversation();
+  if (conversationTurnRequests.has(selected?.id)) return;
+  mode = selected?.locked ? selected.mode : mode;
+  const conversation = selected || createConversation("新对话", mode);
   const conversationId = conversation.id;
-  const preparing = { turnId: "preparing" };
+  // 检索返回前不改动会话本身：失败时它仍是可继续输入的草稿。
+  const preparing = {
+    turnId: "preparing", prompt, mode,
+    progress: { percent: 0, stage: "准备检索", message: "正在确定检索范围…" },
+  };
   conversationTurnRequests.set(conversationId, preparing);
   refreshConversationTurnView(conversationId);
+  const progressKey = `retrieval-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const stopProgress = startRetrievalProgress(progressKey, conversationId, preparing);
   let request;
+  let failure = null;
   try {
-    request = await captureConversationTurnRequest(conversation, mode, prompt);
+    request = await captureConversationTurnRequest(conversation, mode, prompt, "", null, progressKey);
   } catch (error) {
-    showUploadToast(error.message);
-    return;
+    failure = error;
   } finally {
+    stopProgress();
     if (conversationTurnRequests.get(conversationId) === preparing) conversationTurnRequests.delete(conversationId);
-    refreshConversationTurnView(conversationId);
   }
-  conversation = conversations.find((item) => item.id === conversationId);
-  if (!conversation) return;
-  conversation.turns = conversation.turns || [];
+  const target = conversations.find((item) => item.id === conversationId);
+  if (failure) {
+    showUploadToast(failure.message || "材料检索失败，请稍后重试。");
+    refreshConversationTurnView(conversationId);
+    return;
+  }
+  if (!target) {
+    refreshConversationTurnView(conversationId);
+    return;
+  }
+  upsertConversationFromPrompt(prompt, mode, target);
+  target.turns = target.turns || [];
   const timestamp = new Date().toISOString();
   const turn = { id: newId(), mode, prompt, request, status: "pending", error: "", result: null,
     createdAt: timestamp, updatedAt: timestamp };
-  conversation.turns.push(turn);
+  target.turns.push(turn);
   if (selectedConversationId === conversationId) {
     searchInput.value = "";
     chronicleTopic.value = "";
@@ -1214,7 +1279,8 @@ function renderConversationTurns() {
   if (!searchResults || !chronicleResults) return;
   const conversation = getSelectedConversation();
   const turns = conversation?.turns || [];
-  const busy = conversationTurnRequests.has(conversation?.id);
+  const pendingRequest = conversationTurnRequests.get(conversation?.id);
+  const busy = Boolean(pendingRequest);
   const feedScroll = messageFeed.scrollTop;
   searchResults.replaceChildren();
   searchResults.classList.remove("empty-result-list");
@@ -1280,6 +1346,43 @@ function renderConversationTurns() {
     article.append(question, answer, footer);
     searchResults.append(article);
   });
+  if (pendingRequest?.turnId === "preparing") {
+    const article = document.createElement("article");
+    article.className = "conversation-turn";
+    article.setAttribute("aria-label", "正在检索材料");
+    const question = document.createElement("div");
+    question.className = "conversation-question";
+    const prompt = document.createElement("p");
+    prompt.className = "conversation-prompt";
+    prompt.textContent = pendingRequest.prompt || "";
+    question.append(prompt);
+    const answer = document.createElement("div");
+    answer.className = "conversation-answer";
+    const progress = document.createElement("div");
+    progress.className = "conversation-search-progress";
+    progress.setAttribute("role", "status");
+    progress.setAttribute("aria-live", "polite");
+    const head = document.createElement("div");
+    head.className = "conversation-search-progress-head";
+    head.innerHTML = '<span class="conversation-search-progress-stage"></span><span class="conversation-search-progress-percent"></span>';
+    const track = document.createElement("div");
+    track.className = "conversation-search-progress-track";
+    track.setAttribute("role", "progressbar");
+    track.setAttribute("aria-label", "检索进度");
+    track.setAttribute("aria-valuemin", "0");
+    track.setAttribute("aria-valuemax", "100");
+    track.setAttribute("aria-valuenow", "0");
+    const fill = document.createElement("div");
+    fill.className = "conversation-search-progress-fill";
+    track.append(fill);
+    const message = document.createElement("p");
+    message.className = "conversation-search-progress-message";
+    progress.append(head, track, message);
+    answer.append(progress);
+    article.append(question, answer);
+    searchResults.append(article);
+    fillPreparingProgressNode(progress, pendingRequest.progress || {});
+  }
   messageFeed.scrollTop = feedScroll;
 }
 
