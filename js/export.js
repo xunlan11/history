@@ -34,7 +34,7 @@ async function downloadPublicDocument(documentId, { folderId = "", onProgress = 
     const stopProgress = trackDownloadProgress(progressKey, onProgress);
     try {
       const response = await fetch(
-        `${DATA_PROCESSING_URL}/${encodeURIComponent(documentId)}/download?progressKey=${encodeURIComponent(progressKey)}`,
+        documentProcessingUrl(documentId, `/download?progressKey=${encodeURIComponent(progressKey)}`),
         { method: "POST" },
       );
       const payload = await response.json().catch(() => ({}));

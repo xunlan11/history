@@ -99,8 +99,7 @@ async function loadReaderContent(item, page) {
   while (readerContentCache.size > 12) readerContentCache.delete(readerContentCache.keys().next().value);
   entry.promise = (async () => {
     try {
-      const response = await fetch(DATA_PROCESSING_URL + "/" + encodeURIComponent(item.id) + "/pages/" +
-        encodeURIComponent(page.id) + "/reader-content", { cache: "no-store" });
+      const response = await fetch(documentProcessingUrl(item.id, `/pages/${encodeURIComponent(page.id)}/reader-content`), { cache: "no-store" });
       if (!response.ok) return null;
       const content = await response.json();
       if (getReaderContentKey(item, page) !== key || !isReaderContentValid(content, page)) return null;
@@ -114,13 +113,6 @@ async function loadReaderContent(item, page) {
     }
   })();
   return entry.promise;
-}
-
-function readerVisualElement(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
 }
 
 // 图表内的题注、状态行等文字不属于正文区间；只有紧跟图表的“注：”仍按 data-reader-text-start 计入正文。
@@ -139,14 +131,14 @@ function readerVisualSafeUrl(value) {
 }
 
 function createReaderVisual(visual) {
-  const figure = readerVisualElement("figure", "reader-visual");
+  const figure = createReaderNode("figure", "reader-visual");
   figure.dataset.readerVisualId = visual.id;
   figure.tabIndex = 0;
   figure.setAttribute("aria-label", readerVisualKindLabel(visual.kind));
   // 题注文字包一层行内 span：悬停/选中底色才能像正文句子那样逐行高亮，而不是整个块一个矩形。
   const captionText = (text) => {
-    const node = readerVisualElement("figcaption", "reader-visual-caption");
-    if (text) node.append(readerVisualElement("span", "reader-visual-caption-text", text));
+    const node = createReaderNode("figcaption", "reader-visual-caption");
+    if (text) node.append(createReaderNode("span", "reader-visual-caption-text", text));
     return node;
   };
   const captions = (visual.captionCoverage === "included" ? [] : (visual.captions || []).filter((caption) => !caption.inImage)).map((caption) => {
@@ -162,7 +154,7 @@ function createReaderVisual(visual) {
     if (!captions.length && (visual.title || visual.text)) {
       figure.append(readerVisualAuxiliary(captionText(visual.title || visual.text)));
     }
-    figure.append(readerVisualAuxiliary(readerVisualElement("p", "reader-visual-placement-status", "标题归属待核对")));
+    figure.append(readerVisualAuxiliary(createReaderNode("p", "reader-visual-placement-status", "标题归属待核对")));
   } else {
     const url = readerVisualSafeUrl(visual.url);
     if (url) {
@@ -173,13 +165,13 @@ function createReaderVisual(visual) {
       if (visual.width > 0) image.width = visual.width;
       if (visual.height > 0) image.height = visual.height;
       image.addEventListener("error", () => {
-        image.replaceWith(readerVisualAuxiliary(readerVisualElement("p", "reader-visual-unavailable", "图像暂不可用")));
+        image.replaceWith(readerVisualAuxiliary(createReaderNode("p", "reader-visual-unavailable", "图像暂不可用")));
       }, { once: true });
       figure.classList.add("is-zoomable");
       figure.append(image);
     } else if (visual.kind !== "caption") {
-      figure.append(readerVisualAuxiliary(readerVisualElement("p", "reader-visual-unavailable", "图像暂不可用")));
-      const locate = readerVisualAuxiliary(readerVisualElement("button", "reader-visual-locate", "查看原页"));
+      figure.append(readerVisualAuxiliary(createReaderNode("p", "reader-visual-unavailable", "图像暂不可用")));
+      const locate = readerVisualAuxiliary(createReaderNode("button", "reader-visual-locate", "查看原页"));
       locate.type = "button";
       locate.addEventListener("click", () => setReaderVisualActive(visual.id, { scrollImage: true, scrollText: true }));
       figure.append(locate);
@@ -221,7 +213,7 @@ function appendReaderTextSlices(container, text, entry, index) {
     const { leading, body, trailing } = splitSentenceEdges(text.slice(start, end));
     if (leading) container.append(leading);
     if (body) {
-      const span = readerVisualElement("span", index ? "reader-sentence" : "reader-content-text", body);
+      const span = createReaderNode("span", index ? "reader-sentence" : "reader-content-text", body);
       span.dataset.readerTextStart = String(start + leading.length);
       span.dataset.readerTextEnd = String(end - trailing.length);
       if (index) { span.dataset.sentenceId = slice.id; span.tabIndex = 0; }
@@ -241,7 +233,7 @@ function renderReaderContent(page, content, readerIndex = null) {
       const figure = createReaderVisual(content.visuals[entry.visualId]);
       figures.set(entry.visualId, figure);
       if (["unplaced", "approximate"].includes(entry.placement)) {
-        figure.append(readerVisualAuxiliary(readerVisualElement("p", "reader-visual-placement-status",
+        figure.append(readerVisualAuxiliary(createReaderNode("p", "reader-visual-placement-status",
           entry.placement === "unplaced" ? "位置待核对，请对照原页。" : "位置近似，请对照原页。")));
       }
       fragment.append(figure);
@@ -254,7 +246,7 @@ function renderReaderContent(page, content, readerIndex = null) {
       const start = entry.start + raw.length - raw.trimStart().length;
       const end = entry.end - (raw.length - raw.trimEnd().length);
       if (figure && end > start) {
-        const note = readerVisualElement("figcaption", "reader-visual-note");
+        const note = createReaderNode("figcaption", "reader-visual-note");
         note.dataset.readerTextStart = String(start);
         note.dataset.readerTextEnd = String(end);
         appendReaderTextSlices(note, content.displayedText, { ...entry, start, end }, index);
@@ -268,7 +260,7 @@ function renderReaderContent(page, content, readerIndex = null) {
     appendReaderTextSlices(fragment, content.displayedText, entry, index);
   }
   for (const message of content.warnings || []) {
-    const warning = readerVisualElement("p", "reader-visual-placement-status", message);
+    const warning = createReaderNode("p", "reader-visual-placement-status", message);
     warning.dataset.readerAuxiliary = "true";
     fragment.append(warning);
   }
@@ -278,7 +270,7 @@ function renderReaderContent(page, content, readerIndex = null) {
     readerVisualState.selected = null;
     readerVisualState.hovered = null;
     readerVisualState.sentenceActive = false;
-    notifyReaderVisualSelected(null);
+    renderReaderVisualCatalog();
   }
   readerText.replaceChildren(fragment);
   readerText.classList.remove("is-empty");
@@ -378,17 +370,13 @@ function clearReaderVisualSelection() {
   readerVisualState.selected = null;
   readerVisualState.hovered = null;
   applyReaderVisualActive();
-  notifyReaderVisualSelected(null);
+  renderReaderVisualCatalog();
 }
 
 function setReaderVisualSentenceActive(active) {
   readerVisualState.sentenceActive = Boolean(active);
   if (active) readerVisualState.hovered = null;
   applyReaderVisualActive();
-}
-
-function notifyReaderVisualSelected(id, options = {}) {
-  renderReaderVisualCatalog();
 }
 
 function setReaderVisualActive(id, options = {}) {
@@ -400,7 +388,7 @@ function setReaderVisualActive(id, options = {}) {
   if (options.hover) readerVisualState.hovered = state;
   else { readerVisualState.selected = state; readerVisualState.hovered = null; }
   applyReaderVisualActive();
-  if (!options.hover) notifyReaderVisualSelected(id, options);
+  if (!options.hover) renderReaderVisualCatalog();
   const find = (container) => Array.from(container?.querySelectorAll("[data-reader-visual-id]") || []).find((node) =>
     node.dataset.readerVisualId === id && (options.captionId ? node.dataset.readerCaptionId === options.captionId : !node.dataset.readerCaptionId));
   const scroll = (container) => {
@@ -433,9 +421,9 @@ function openReaderVisualLarge(id) {
   const figure = Array.from(readerText.querySelectorAll(".reader-visual")).find((node) => node.dataset.readerVisualId === id);
   if (!figure) return;
   document.querySelector(".reader-visual-dialog")?.remove();
-  const dialog = readerVisualElement("dialog", "reader-visual-dialog");
+  const dialog = createReaderNode("dialog", "reader-visual-dialog");
   dialog.setAttribute("aria-label", "图表大图，滚轮可缩放");
-  const close = readerVisualElement("button", "reader-visual-dialog-close", "关闭");
+  const close = createReaderNode("button", "reader-visual-dialog-close", "关闭");
   close.type = "button";
   close.addEventListener("click", () => { if (dialog.open) dialog.close(); else dialog.remove(); });
   const copy = figure.cloneNode(true);

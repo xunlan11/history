@@ -863,12 +863,17 @@ class Scheduler:
                 continue
             self._launch(lane, doc, operation, number)
 
-    @classmethod
-    def _body_complete(cls, doc, cp, total):
-        omitted = set(cp.get("omittedPages", []))
+    @staticmethod
+    def _pages_by_number(doc):
         pages = {}
         for page in doc.get("pages", []):
             pages.setdefault(page.get("pageNumber"), page)
+        return pages
+
+    @classmethod
+    def _body_complete(cls, doc, cp, total):
+        omitted = set(cp.get("omittedPages", []))
+        pages = cls._pages_by_number(doc)
         for number in range(1, total + 1):
             if number in omitted:
                 continue
@@ -887,9 +892,7 @@ class Scheduler:
           只是可选页被限制在当前块内。
         """
         omitted = set(cp.get("omittedPages", []))
-        pages = {}
-        for page in doc.get("pages", []):
-            pages.setdefault(page.get("pageNumber"), page)
+        pages = cls._pages_by_number(doc)
 
         def page_for(number):
             return pages.get(number)

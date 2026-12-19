@@ -738,7 +738,7 @@ let readerLinkSelectionTimer = null;
 let readerEditingPageKey = "";
 
 function getReaderIndexUrl(documentId, pageId) {
-  return DATA_PROCESSING_URL + "/" + encodeURIComponent(documentId) + "/pages/" + encodeURIComponent(pageId) + "/reader-index";
+  return documentProcessingUrl(documentId, `/pages/${encodeURIComponent(pageId)}/reader-index`);
 }
 
 function getReaderIndexKey(item, page) {

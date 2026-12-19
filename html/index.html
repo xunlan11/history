@@ -17,13 +17,13 @@
                 <button class="status-action hidden" id="version-update-button" type="button">更新</button>
               </span>
               <span class="service-item">
-                <span class="service-label">识别：</span><b id="ocr-service-status" class="service-warn">未连接</b>
+                <span>识别：</span><b id="ocr-service-status" class="service-warn">未连接</b>
               </span>
               <span class="service-item">
-                <span class="service-label">嵌入：</span><b id="embedding-service-status" class="service-warn">未连接</b>
+                <span>嵌入：</span><b id="embedding-service-status" class="service-warn">未连接</b>
               </span>
               <span class="service-item">
-                <span class="service-label">生成：</span><b id="llm-service-status" class="service-warn">未连接</b>
+                <span>生成：</span><b id="llm-service-status" class="service-warn">未连接</b>
               </span>
             </div>
             <div class="status-title">
@@ -91,9 +91,9 @@
                   <textarea id="search-input" rows="3" placeholder="问书库：输入问题，系统会结合已整理文献回答"></textarea>
                   <input id="chronicle-topic" type="hidden" />
                   <div class="smart-actions">
-                    <button class="chip-button active" id="chat-button" type="button" data-smart-mode="chat">对话</button>
-                    <button class="chip-button" id="search-button" type="button" data-smart-mode="search">检索</button>
-                    <button class="chip-button" id="build-chronicle" type="button" data-smart-mode="chronicle">编年</button>
+                    <button class="chip-button active" type="button" data-smart-mode="chat">对话</button>
+                    <button class="chip-button" type="button" data-smart-mode="search">检索</button>
+                    <button class="chip-button" type="button" data-smart-mode="chronicle">编年</button>
                     <button class="reference-trigger" id="open-reference-documents" type="button">
                       ＋ 导入文献
                       <span class="reference-trigger-count hidden" id="reference-document-count"></span>
@@ -127,6 +127,7 @@
     <div id="reference-documents-fragment-slot"></div>
     <div id="share-fragment-slot"></div>
     <div id="registration-fragment-slot"></div>
+    <script src="../js/bootstrap-common.js"></script>
     <script src="../js/bootstrap.js"></script>
   </body>
 </html>

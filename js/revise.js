@@ -138,7 +138,7 @@ async function submitDocumentRevision(batch) {
   try {
     // 先把本地未同步的改动推上去，避免稍后的推送覆盖刚提交的元数据。
     await flushPendingSync();
-    const response = await fetch(`${DATA_PROCESSING_URL}/${encodeURIComponent(batch.existing.documentId)}/revise`, {
+    const response = await fetch(documentProcessingUrl(batch.existing.documentId, "/revise"), {
       method: "POST",
       signal: batch.controller.signal,
       cache: "no-store",

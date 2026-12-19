@@ -23,6 +23,19 @@ function endpoint(proxiedPath) {
   return `${HISTORY_BASE}/api${proxiedPath}`;
 }
 
+const PROCESSING_STAGE_KEYS = ["ocr", "variant", "punctuation", "proofreading"];
+
+function documentProcessingUrl(documentId, suffix = "") {
+  return `${DATA_PROCESSING_URL}/${encodeURIComponent(documentId)}${suffix}`;
+}
+
+function createReaderNode(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
 const DATA_PROCESSING_URL = endpoint("/data/api/documents");
 const DOCUMENT_PREPARATION_URL = endpoint("/data/api/documents/preparation");
 const OCR_SERVICE_URL = endpoint("/ocr/ocr");
@@ -490,7 +503,7 @@ function normalizePageEntry(page) {
     textLength: Number(page.textLength) || 0,
     hasProcessedText: page.hasProcessedText === true || Boolean(page.punctuatedText),
     // 索引页没有正文；按页懒加载成功后置为 true（完整页默认就是 true）。
-    // 旧版本缓存降级成索引时没有标记，用 hasText 但没有正文来兜底识别。
+    // 缓存里的索引页可能缺少 __textLoaded，用 hasText 但没有正文来识别。
     __textLoaded: page.__textLoaded !== undefined
       ? page.__textLoaded !== false
       : !(page.hasText === true && !page.ocrText && !page.punctuatedText),
@@ -689,18 +702,7 @@ function applyServerState(payload) {
   conversations = nextConversations;
   if (Object.hasOwn(payload, "shelf") && !isShelfDirty()) applyShelfState(payload.shelf);
 
-  selectedDocumentId = documents.some((item) => item.id === selectedDocumentId)
-    ? selectedDocumentId
-    : documents[0]?.id || null;
-
-  const selectedDocument = getSelectedDocument();
-  selectedPageId = selectedDocument?.pages?.some((page) => page.id === selectedPageId)
-    ? selectedPageId
-    : selectedDocument?.pages?.[0]?.id || null;
-
-  selectedConversationId = conversations.some((item) => item.id === selectedConversationId)
-    ? selectedConversationId
-    : conversations[0]?.id || null;
+  reconcileCurrentSelection();
 
   syncCursor = String(payload.syncCursor || "");
   localStorage.setItem(SYNC_CURSOR_STORAGE_KEY, syncCursor);
@@ -912,16 +914,7 @@ function applyServerChanges(payload) {
     }
   }
 
-  selectedDocumentId = documents.some((item) => item.id === selectedDocumentId)
-    ? selectedDocumentId
-    : documents[0]?.id || null;
-  const selectedDocument = getSelectedDocument();
-  selectedPageId = selectedDocument?.pages?.some((page) => page.id === selectedPageId)
-    ? selectedPageId
-    : selectedDocument?.pages?.[0]?.id || null;
-  selectedConversationId = conversations.some((item) => item.id === selectedConversationId)
-    ? selectedConversationId
-    : conversations[0]?.id || null;
+  reconcileCurrentSelection();
 
   delta.selectionChanged = previousSelection[0] !== selectedDocumentId ||
     previousSelection[1] !== selectedPageId ||
@@ -2015,7 +2008,7 @@ function savePendingProcessingCancels(ids) {
 async function flushProcessingCancel(documentId) {
   try {
     const response = await fetch(
-      `${DATA_PROCESSING_URL}/${encodeURIComponent(documentId)}/processing`,
+      documentProcessingUrl(documentId, "/processing"),
       { method: "DELETE", keepalive: true },
     );
     if (!response.ok) {
@@ -2151,6 +2144,19 @@ function getPageImageSource(page) {
   return dataUrl;
 }
 
+function reconcileCurrentSelection() {
+  selectedDocumentId = documents.some((item) => item.id === selectedDocumentId)
+    ? selectedDocumentId
+    : documents[0]?.id || null;
+  const selectedDocument = getSelectedDocument();
+  selectedPageId = selectedDocument?.pages?.some((page) => page.id === selectedPageId)
+    ? selectedPageId
+    : selectedDocument?.pages?.[0]?.id || null;
+  selectedConversationId = conversations.some((item) => item.id === selectedConversationId)
+    ? selectedConversationId
+    : conversations[0]?.id || null;
+}
+
 function hasPageText(page) {
   if (!page) return false;
   if (page.hasText === true) return true;
@@ -2166,9 +2172,8 @@ function getPageProcessedText(page) {
 }
 
 function normalizeStageProgress(value, total = 0) {
-  const stages = ["ocr", "variant", "punctuation", "proofreading"];
   const source = value && typeof value === "object" ? value : {};
-  return Object.fromEntries(stages.map((stage) => {
+  return Object.fromEntries(PROCESSING_STAGE_KEYS.map((stage) => {
     const entry = source[stage] || {};
     return [stage, {
       done: Math.min(Number(total) || 0, Math.max(0, Number(entry.done) || 0)),
@@ -2204,9 +2209,8 @@ function describeOcrProgressDetail(detail, includePage = false) {
 
 // 单页阶段任务的实时进度（调度器内存快照，只在 /processing 轮询里出现）。
 function normalizeStagePages(value) {
-  const stages = ["ocr", "variant", "punctuation", "proofreading"];
   const source = value && typeof value === "object" ? value : {};
-  return Object.fromEntries(stages.map((stage) => {
+  return Object.fromEntries(PROCESSING_STAGE_KEYS.map((stage) => {
     const entry = source[stage];
     if (!entry || typeof entry !== "object") return [stage, null];
     return [stage, {

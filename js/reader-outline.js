@@ -14,13 +14,6 @@ function readerOutlineSnapshot(item) {
     Number(item?.__pagesRevision) || 0]);
 }
 
-function readerOutlineNode(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
 function ensureReaderOutline() {
   const state = readerOutlineState;
   const button = document.querySelector('[data-reader-sidebar-tab="chapters"]');
@@ -87,12 +80,12 @@ function renderReaderOutline() {
   const listScrollTop = panel.querySelector(".reader-chapter-catalog-items")?.scrollTop || 0;
   panel.setAttribute("aria-busy", String(state.loading));
   panel.replaceChildren();
-  const heading = readerOutlineNode("div", "section-heading reader-chapter-catalog-heading");
-  heading.append(readerOutlineNode("h3", "", "章节"));
+  const heading = createReaderNode("div", "section-heading reader-chapter-catalog-heading");
+  heading.append(createReaderNode("h3", "", "章节"));
   panel.append(heading);
   // 提示只在没有目录可看时出现；有目录就直接给结构。
   const addStatus = (text) => {
-    const status = readerOutlineNode("p", "reader-chapter-catalog-status");
+    const status = createReaderNode("p", "reader-chapter-catalog-status");
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
     status.textContent = text;
@@ -103,7 +96,7 @@ function renderReaderOutline() {
   if (state.loading) { addStatus("正在识别章节标题…"); return; }
   if (state.error) {
     addStatus(state.error);
-    const retry = readerOutlineNode("button", "reader-chapter-catalog-retry", "重试");
+    const retry = createReaderNode("button", "reader-chapter-catalog-retry", "重试");
     retry.type = "button";
     retry.addEventListener("click", () => {
       readerOutlineCache.delete(state.snapshot);
@@ -118,7 +111,7 @@ function renderReaderOutline() {
     addStatus(outline.complete ? "未识别到章节标题" : "尚未识别到章节标题，目录仍在生成");
     return;
   }
-  const list = readerOutlineNode("ol", "reader-chapter-catalog-items");
+  const list = createReaderNode("ol", "reader-chapter-catalog-items");
   const children = readerOutlineTree(outline.items);
   const expanded = state.expanded;
   const appendEntry = (entry) => {
@@ -126,26 +119,25 @@ function renderReaderOutline() {
     const open = expanded.has(entry.id);
     const li = document.createElement("li");
     li.className = "reader-chapter-catalog-row";
-    li.dataset.outlineLevel = String(entry.level);
     li.style.paddingLeft = `${(entry.level - 1) * 14}px`;
     if (kids.length) {
-      const toggle = readerOutlineNode("button", "reader-chapter-catalog-toggle", open ? "▾" : "▸");
+      const toggle = createReaderNode("button", "reader-chapter-catalog-toggle", open ? "▾" : "▸");
       toggle.type = "button";
       toggle.dataset.outlineToggle = entry.id;
       toggle.setAttribute("aria-expanded", String(open));
       toggle.setAttribute("aria-label", `${open ? "收起" : "展开"}：${entry.title}`);
       li.append(toggle);
     } else {
-      const spacer = readerOutlineNode("span", "reader-chapter-catalog-toggle");
+      const spacer = createReaderNode("span", "reader-chapter-catalog-toggle");
       spacer.setAttribute("aria-hidden", "true");
       li.append(spacer);
     }
-    const button = readerOutlineNode("button", "reader-chapter-catalog-item");
+    const button = createReaderNode("button", "reader-chapter-catalog-item");
     button.type = "button";
     button.dataset.outlineId = entry.id;
     button.dataset.level = String(entry.level);
-    button.append(readerOutlineNode("span", "reader-chapter-catalog-title", entry.title));
-    button.append(readerOutlineNode("span", "reader-chapter-catalog-page", `第 ${entry.pageNumber} 页`));
+    button.append(createReaderNode("span", "reader-chapter-catalog-title", entry.title));
+    button.append(createReaderNode("span", "reader-chapter-catalog-page", `第 ${entry.pageNumber} 页`));
     if (entry.id === state.activeId) button.setAttribute("aria-current", "true");
     li.append(button);
     list.append(li);
@@ -215,7 +207,7 @@ async function syncReaderOutline(item) {
     readerOutlineCache.set(snapshot, entry);
     while (readerOutlineCache.size > 6) readerOutlineCache.delete(readerOutlineCache.keys().next().value);
     entry.promise = (async () => {
-      const response = await fetch(DATA_PROCESSING_URL + "/" + encodeURIComponent(item.id) + "/outline", { cache: "no-store" });
+      const response = await fetch(documentProcessingUrl(item.id, "/outline"), { cache: "no-store" });
       if (!response.ok) throw new Error("章节目录加载失败，请重试");
       const outline = await response.json();
       if (!isReaderOutlineValid(outline, item)) throw new Error("章节目录数据无效，请重试");

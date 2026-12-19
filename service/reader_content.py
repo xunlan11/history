@@ -46,28 +46,28 @@ def body_text(result):
                      if b.get("type") not in NON_BODY_TYPES and str(b.get("text") or "").strip()).strip()
 
 
-def region_for(block, width, height):
-    box = block.get("bbox")
+def _parse_box(values):
     try:
-        box = [float(n) for n in box]
-        if len(box) != 4 or not all(math.isfinite(n) for n in box):
-            return []
-        x1, y1, x2, y2 = box
-        if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
-            return []
-        return [{"bbox": box}]
-    except (TypeError, ValueError):
-        return []
-
-
-def block_box(block):
-    try:
-        x1, y1, x2, y2 = (float(n) for n in block.get("bbox"))
+        x1, y1, x2, y2 = (float(n) for n in values)
     except (TypeError, ValueError):
         return None
     if not all(math.isfinite(n) for n in (x1, y1, x2, y2)) or x2 <= x1 or y2 <= y1:
         return None
     return x1, y1, x2, y2
+
+
+def region_for(block, width, height):
+    box = _parse_box(block.get("bbox"))
+    if not box:
+        return []
+    x1, y1, x2, y2 = box
+    if not (0 <= x1 and x2 <= width and 0 <= y1 and y2 <= height):
+        return []
+    return [{"bbox": list(box)}]
+
+
+def block_box(block):
+    return _parse_box(block.get("bbox"))
 
 
 def visual_anchor(block, blocks):
@@ -306,13 +306,7 @@ def _region_box(item):
     regions = item.get("sourceRegions") or []
     if not regions:
         return None
-    try:
-        x1, y1, x2, y2 = (float(n) for n in regions[0].get("bbox"))
-    except (TypeError, ValueError):
-        return None
-    if not all(math.isfinite(n) for n in (x1, y1, x2, y2)) or x2 <= x1 or y2 <= y1:
-        return None
-    return x1, y1, x2, y2
+    return _parse_box(regions[0].get("bbox"))
 
 
 def merge_caption_visuals(visuals, layout):

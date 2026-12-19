@@ -89,37 +89,28 @@ function renderModelServiceStatus(node, result, modelLabel) {
   setServiceTooltip(node, modelLabel, result.ready ? describeServiceTarget(result) : "");
 }
 
-async function refreshOcrServiceStatus() {
-  if (!ocrServiceStatus) return;
+async function refreshModelServiceStatus(node, url, errorMessage, modelLabel) {
+  if (!node) return;
   try {
-    const result = await fetchServiceJson(OCR_HEALTH_URL, "OCR health check failed");
-    renderModelServiceStatus(ocrServiceStatus, result, "识别模型");
+    const result = await fetchServiceJson(url, errorMessage);
+    renderModelServiceStatus(node, result, modelLabel);
   } catch (error) {
-    setServiceStatus(ocrServiceStatus, "未连接", "service-warn");
-    setServiceTooltip(ocrServiceStatus, "", "");
+    setServiceStatus(node, "未连接", "service-warn");
+    setServiceTooltip(node, "", "");
   }
 }
 
-async function refreshEmbeddingServiceStatus() {
-  if (!embeddingServiceStatus) return;
-  try {
-    const result = await fetchServiceJson(EMBEDDING_HEALTH_URL, "Embedding health check failed");
-    renderModelServiceStatus(embeddingServiceStatus, result, "嵌入模型");
-  } catch (error) {
-    setServiceStatus(embeddingServiceStatus, "未连接", "service-warn");
-    setServiceTooltip(embeddingServiceStatus, "", "");
-  }
+function refreshOcrServiceStatus() {
+  return refreshModelServiceStatus(ocrServiceStatus, OCR_HEALTH_URL, "OCR health check failed", "识别模型");
 }
 
-async function refreshLlmServiceStatus() {
-  if (!llmServiceStatus) return;
-  try {
-    const result = await fetchServiceJson(LLM_HEALTH_URL, "LLM health check failed");
-    renderModelServiceStatus(llmServiceStatus, result, "生成模型");
-  } catch (error) {
-    setServiceStatus(llmServiceStatus, "未连接", "service-warn");
-    setServiceTooltip(llmServiceStatus, "", "");
-  }
+function refreshEmbeddingServiceStatus() {
+  return refreshModelServiceStatus(embeddingServiceStatus, EMBEDDING_HEALTH_URL,
+    "Embedding health check failed", "嵌入模型");
+}
+
+function refreshLlmServiceStatus() {
+  return refreshModelServiceStatus(llmServiceStatus, LLM_HEALTH_URL, "LLM health check failed", "生成模型");
 }
 
 function showVersionStatus(text, className = "service-warn") {

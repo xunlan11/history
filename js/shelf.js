@@ -306,10 +306,8 @@ function renderShelfTitle(listNode, folder, state = getShelfState()) {
   if (!node) return;
   const parts = getShelfPathParts(folder, state);
   if (listNode.dataset.publicLibrary === "true") parts.push("公开文献库");
-  node.classList.remove("is-collapsed");
   node.textContent = parts.join(" › ");
   if (parts.length < 2 || node.scrollWidth <= node.clientWidth + 1) return;
-  node.classList.add("is-collapsed");
   node.textContent = `${"›".repeat(parts.length - 1)}${parts[parts.length - 1]}`;
 }
 
@@ -327,7 +325,7 @@ window.addEventListener("resize", () => {
 
 function createShelfUtilityCard(className, symbol, name) {
   const card = document.createElement("article");
-  card.className = `book-card shelf-utility-card ${className}`;
+  card.className = `book-card ${className}`;
   const button = document.createElement("button");
   button.type = "button";
   button.className = "book-open shelf-utility-cover";

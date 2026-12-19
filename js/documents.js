@@ -426,21 +426,17 @@ function fillBookCard(card, item, index) {
     (isDocumentRegistrationPending(item) || isProcessingTaskPending(item));
   const statusText = uploadText || preparationText || (backendStatusPending ? item.status : "");
 
-  card.classList.toggle("selected", item.id === selectedDocumentId);
   card.classList.remove(...BOOK_COVER_CLASSES);
   card.classList.add(`cover-${normalizeCoverVariant(item.coverVariant, index)}`);
   card.classList.toggle("is-preparing", Boolean(!uploadText && preparationText));
-  card.classList.toggle("read-only", !canEdit);
   card.dataset.documentId = item.id;
   card.dataset.shelfKey = `document:${item.id}`;
-  card.dataset.documentIndex = String(index);
   if (canEdit) openButton.removeAttribute("title");
   else openButton.title = "预览公开文献，可下载到我的文献库后编辑";
   card.querySelector(".book-title").textContent = getDocumentDisplayTitle(item);
   card.querySelector(".book-year").textContent = item.year || "年份未录";
   const pagesNode = card.querySelector(".book-pages");
   pagesNode.textContent = statusText ? shortenDocumentCardStatus(statusText) : `${item.pages.length} 页`;
-  pagesNode.classList.toggle("is-status", Boolean(statusText));
   if (statusText) pagesNode.title = statusText;
   else pagesNode.removeAttribute("title");
   card.querySelector(".book-author").textContent = item.author || "著者未录";
@@ -557,7 +553,6 @@ function startDocumentDrag() {
   const rect = state.card.getBoundingClientRect();
   const previewNode = state.card.cloneNode(true);
   previewNode.classList.add("book-drag-preview");
-  previewNode.classList.remove("selected");
   previewNode.setAttribute("aria-hidden", "true");
   previewNode.style.width = `${rect.width}px`;
   previewNode.style.height = `${rect.height}px`;

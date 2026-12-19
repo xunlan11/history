@@ -60,7 +60,7 @@ function applyBackendProcessingDocument(documentId, payload, options = {}) {
 async function requestBackendProcessing(documentId, options = {}) {
   const headers = { "X-Pages-Mode": "index" };
   if (options.body) headers["Content-Type"] = "application/json";
-  const response = await fetch(`${DATA_PROCESSING_URL}/${encodeURIComponent(documentId)}/processing${options.suffix || ""}`, {
+  const response = await fetch(documentProcessingUrl(documentId, `/processing${options.suffix || ""}`), {
     cache: "no-store", method: options.method || "GET", headers,
     ...(options.body ? { body: JSON.stringify(options.body) } : {}),
   });

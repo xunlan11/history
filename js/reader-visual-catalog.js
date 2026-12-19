@@ -12,13 +12,6 @@ function readerVisualCatalogSnapshot(item) {
     Number(item?.__pagesRevision) || 0, item?.catalogRevision]);
 }
 
-function readerVisualCatalogNode(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
-}
-
 function ensureReaderVisualCatalog() {
   const state = readerVisualCatalogState;
   const button = document.querySelector('[data-reader-sidebar-tab="catalog"]');
@@ -57,12 +50,12 @@ function renderReaderVisualCatalog() {
   const listScrollTop = panel.querySelector(".reader-visual-catalog-items")?.scrollTop || 0;
   panel.setAttribute("aria-busy", String(state.loading));
   panel.replaceChildren();
-  const heading = readerVisualCatalogNode("div", "section-heading reader-visual-catalog-heading");
-  heading.append(readerVisualCatalogNode("h3", "", "图表目录"));
+  const heading = createReaderNode("div", "section-heading reader-visual-catalog-heading");
+  heading.append(createReaderNode("h3", "", "图表目录"));
   panel.append(heading);
   // 提示只在没有图表可看时出现；有图表就直接给列表。
   const addStatus = (text) => {
-    const status = readerVisualCatalogNode("p", "reader-visual-catalog-status");
+    const status = createReaderNode("p", "reader-visual-catalog-status");
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
     status.textContent = text;
@@ -73,7 +66,7 @@ function renderReaderVisualCatalog() {
   if (state.loading) { addStatus("正在加载图表目录…"); return; }
   if (state.error) {
     addStatus(state.error);
-    const retry = readerVisualCatalogNode("button", "reader-visual-catalog-retry", "重试");
+    const retry = createReaderNode("button", "reader-visual-catalog-retry", "重试");
     retry.type = "button";
     retry.addEventListener("click", () => {
       readerVisualCatalogCache.delete(state.snapshot);
@@ -89,10 +82,10 @@ function renderReaderVisualCatalog() {
     addStatus(catalog.complete ? "暂无图表" : "已索引页面暂无图表，目录仍在生成");
     return;
   }
-  const list = readerVisualCatalogNode("ol", "reader-visual-catalog-items");
+  const list = createReaderNode("ol", "reader-visual-catalog-items");
   for (const entry of entries) {
     const li = document.createElement("li");
-    const button = readerVisualCatalogNode("button", "reader-visual-catalog-item");
+    const button = createReaderNode("button", "reader-visual-catalog-item");
     button.type = "button";
     button.dataset.catalogPageId = entry.pageId;
     button.dataset.catalogVisualId = entry.visualId;
@@ -101,8 +94,8 @@ function renderReaderVisualCatalog() {
       : entry.kind === "figure" || entry.kind === "chart" ? "图" : "未归类";
     const title = entry.title || "未题名";
     const stateLabel = entry.status === "missing" ? " · 图像待提取" : entry.status === "unassigned" ? " · 待核对" : "";
-    button.append(readerVisualCatalogNode("span", "reader-visual-catalog-title", `${kindLabel} · ${title}${stateLabel}`));
-    button.append(readerVisualCatalogNode("span", "reader-visual-catalog-page", `第 ${entry.pageNumber} 页`));
+    button.append(createReaderNode("span", "reader-visual-catalog-title", `${kindLabel} · ${title}${stateLabel}`));
+    button.append(createReaderNode("span", "reader-visual-catalog-page", `第 ${entry.pageNumber} 页`));
     const selected = getSelectedPage();
     if (selected?.id === entry.pageId && readerVisualState.selected?.id === entry.visualId) {
       button.setAttribute("aria-current", "true");
@@ -175,7 +168,7 @@ async function syncReaderVisualCatalog(item) {
     readerVisualCatalogCache.set(snapshot, entry);
     while (readerVisualCatalogCache.size > 6) readerVisualCatalogCache.delete(readerVisualCatalogCache.keys().next().value);
     entry.promise = (async () => {
-      const response = await fetch(DATA_PROCESSING_URL + "/" + encodeURIComponent(item.id) + "/visual-catalog", { cache: "no-store" });
+      const response = await fetch(documentProcessingUrl(item.id, "/visual-catalog"), { cache: "no-store" });
       if (!response.ok) throw new Error("图表目录加载失败，请重试");
       const catalog = await response.json();
       if (!isReaderVisualCatalogValid(catalog, item)) throw new Error("图表目录数据无效，请重试");

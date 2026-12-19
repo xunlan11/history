@@ -1009,14 +1009,30 @@ def call_ollama_chat_completion(
     return "".join(parts)
 
 
-def iter_ollama_chat_stream(url: str, payload: dict[str, Any], timeout: int) -> Iterator[dict[str, Any]]:
-    """Ollama /api/chat 的流式响应是逐行 JSON（NDJSON）。"""
+def _llm_request(url: str, payload: dict[str, Any] | None = None, method: str = "POST") -> urllib.request.Request:
     headers = {"Content-Type": "application/json"}
     api_key = os.getenv("LLM_API_KEY", "")
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return urllib.request.Request(url, data=data, headers=headers, method=method)
+
+
+def _map_request_error(exc: BaseException) -> LlmServiceError:
+    if isinstance(exc, urllib.error.HTTPError):
+        detail = exc.read().decode("utf-8", errors="ignore")
+        cls = LlmServiceUnavailable if exc.code in {429, 502, 503, 504} else LlmServiceError
+        return cls(f"大模型接口请求失败：HTTP {exc.code} {detail}")
+    if isinstance(exc, urllib.error.URLError):
+        return LlmServiceUnavailable(f"无法连接大模型服务：{exc.reason}")
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return LlmServiceUnavailable("大模型请求超时。")
+    return LlmServiceUnavailable(f"无法连接大模型服务：{exc}")
+
+
+def iter_ollama_chat_stream(url: str, payload: dict[str, Any], timeout: int) -> Iterator[dict[str, Any]]:
+    """Ollama /api/chat 的流式响应是逐行 JSON（NDJSON）。"""
+    request = _llm_request(url, payload)
 
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -1032,16 +1048,8 @@ def iter_ollama_chat_stream(url: str, payload: dict[str, Any], timeout: int) -> 
                     raise LlmServiceError(f"大模型流式返回错误：{chunk['error']}")
                 if isinstance(chunk, dict):
                     yield chunk
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="ignore")
-        cls = LlmServiceUnavailable if exc.code in {429, 502, 503, 504} else LlmServiceError
-        raise cls(f"大模型接口请求失败：HTTP {exc.code} {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise LlmServiceUnavailable(f"无法连接大模型服务：{exc.reason}") from exc
-    except (TimeoutError, socket.timeout) as exc:
-        raise LlmServiceUnavailable("大模型请求超时。") from exc
     except OSError as exc:
-        raise LlmServiceUnavailable(f"无法连接大模型服务：{exc}") from exc
+        raise _map_request_error(exc) from exc
 
 
 def request_json(
@@ -1050,32 +1058,15 @@ def request_json(
     payload: dict[str, Any] | None = None,
     timeout: int = LLM_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    headers = {"Content-Type": "application/json"}
-    api_key = os.getenv("LLM_API_KEY", "")
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    data = None
-    if payload is not None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    request = _llm_request(url, payload, method)
 
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="ignore")
-        cls = LlmServiceUnavailable if exc.code in {429, 502, 503, 504} else LlmServiceError
-        raise cls(f"大模型接口请求失败：HTTP {exc.code} {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise LlmServiceUnavailable(f"无法连接大模型服务：{exc.reason}") from exc
-    except (TimeoutError, socket.timeout) as exc:
-        raise LlmServiceUnavailable("大模型请求超时。") from exc
-    except OSError as exc:
-        raise LlmServiceUnavailable(f"无法连接大模型服务：{exc}") from exc
     except UnicodeDecodeError as exc:
         raise LlmServiceError("大模型接口返回的文字编码异常。") from exc
+    except OSError as exc:
+        raise _map_request_error(exc) from exc
 
     try:
         return json.loads(body)

@@ -3,17 +3,19 @@
   --font-hei: "SimHei", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif;
   --font-kai: "KaiTi", "STKaiti", "Kaiti SC", "SimKai", "KaiTi_GB2312", serif;
   --font-ui: var(--font-hei);
-  --bg: #f4f6f5;
+  --bg: #f6f7f4;
   --surface: #ffffff;
-  --surface-2: #eef3f0;
-  --text: #1c2521;
-  --muted: #66736d;
-  --line: #d9e0dc;
-  --primary: #2f6f5e;
-  --primary-dark: #245548;
+  --surface-2: #eef1ec;
+  --text: #20241f;
+  --muted: #747b74;
+  --line: #dde2dc;
+  --primary: #2d6b5c;
+  --primary-dark: #1f5145;
   --accent: #8f4a3d;
   --focus: #d19a38;
-  --shadow: 0 16px 40px rgba(28, 37, 33, 0.08);
+  --red: #d84233;
+  --shadow: 0 18px 44px rgba(32, 36, 31, 0.1);
+  --book-shadow: 0 16px 26px rgba(32, 36, 31, 0.18);
 }
 
 :root[data-font="hei"] {
@@ -31,7 +33,9 @@
 body {
   margin: 0;
   min-height: 100vh;
-  background: var(--bg);
+  background:
+    radial-gradient(circle at 18% 8%, rgba(183, 139, 85, 0.12), transparent 26%),
+    linear-gradient(180deg, #fafbf8 0%, var(--bg) 46%, #eef1ef 100%);
   color: var(--text);
   font-family: var(--font-ui);
 }
@@ -1258,18 +1262,10 @@ button:focus-visible {
 
 .reader-nav-row {
   display: flex;
-  gap: 12px;
-  align-items: end;
-}
-
-.reader-nav-row {
-  justify-content: flex-start;
+  justify-content: center;
   align-items: center;
   flex-wrap: wrap;
-}
-
-.reader-nav-row {
-  justify-content: center;
+  gap: 12px;
   padding-top: 14px;
 }
 
@@ -1366,6 +1362,7 @@ button:focus-visible {
 }
 
 .reader-text-heading {
+  position: relative;
   min-height: 28px;
   justify-content: space-between;
   text-align: left;
@@ -1378,10 +1375,6 @@ button:focus-visible {
 }
 
 /* 标题栏（第一行）列间两条竖虚线，落在列间空隙正中并撑满行高 */
-.reader-text-heading {
-  position: relative;
-}
-
 .reader-text-heading::before,
 .reader-text-heading::after {
   content: "";
@@ -1610,31 +1603,8 @@ mark {
   }
 }
 
-:root {
-  --bg: #f6f7f4;
-  --surface: #ffffff;
-  --surface-2: #eef1ec;
-  --text: #20241f;
-  --muted: #747b74;
-  --line: #dde2dc;
-  --primary: #2d6b5c;
-  --primary-dark: #1f5145;
-  --red: #d84233;
-  --gold: #b78b55;
-  --blue: #5477d8;
-  --ink: #161916;
-  --shadow: 0 18px 44px rgba(32, 36, 31, 0.1);
-  --book-shadow: 0 16px 26px rgba(32, 36, 31, 0.18);
-}
-
 html {
   scroll-behavior: smooth;
-}
-
-body {
-  background:
-    radial-gradient(circle at 18% 8%, rgba(183, 139, 85, 0.12), transparent 26%),
-    linear-gradient(180deg, #fafbf8 0%, var(--bg) 46%, #eef1ef 100%);
 }
 
 .app-shell {
@@ -1643,19 +1613,6 @@ body {
   min-height: 100dvh;
 }
 
-.main {
-  width: min(1180px, 100%);
-  margin: 0 auto;
-  padding: 34px 24px 56px;
-}
-
-.reader-topbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 24px;
-}
 
 .reader-topbar h2 {
   margin: 4px 0 0;
@@ -2831,10 +2788,6 @@ a.citation:hover {
 }
 
 @media (max-width: 680px) {
-  .main {
-    padding: 22px 16px 40px;
-  }
-
   .reader-topbar,
   .result-item,
   .reader-nav-row {
@@ -2916,6 +2869,7 @@ body {
 
 .main {
   width: 100%;
+  margin: 0 auto;
   height: 100vh;
   height: 100dvh;
   padding: 0;
@@ -3656,7 +3610,6 @@ body.home-resizing-row * {
 
 .conversation-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 30px;
   align-items: center;
   gap: 4px;
   width: 100%;
@@ -3932,6 +3885,11 @@ body.home-resizing-row * {
   overflow-wrap: anywhere;
 }
 
+/* 检索结果表需要整行宽度；fit-content 会让表格按最小内容宽度收缩。 */
+.conversation-answer.conversation-answer-retrieval {
+  width: 100%;
+}
+
 .conversation-retrieval {
   min-width: 0;
   width: 100%;
@@ -4156,10 +4114,6 @@ body.home-resizing-row * {
   overflow: hidden;
 }
 
-.reader-topbar {
-  margin-bottom: 0;
-}
-
 .documents-nav {
   display: flex;
   align-items: center;
@@ -4222,15 +4176,10 @@ body.home-resizing-row * {
 }
 
 #reader-view.active {
-  height: 100vh;
-  height: 100dvh;
-  padding: 28px;
-  overflow: auto;
-}
-
-#reader-view.active {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
+  height: 100vh;
+  height: 100dvh;
   gap: 14px;
   padding: 14px;
   overflow: hidden;
@@ -4847,7 +4796,6 @@ body.home-resizing-row * {
   font-size: 15px;
   line-height: 1.35;
 }
-.folder-count { color: #8b7b61; font-size: 11px; }
 .folder-rename {
   position: relative;
   z-index: 2;
@@ -5011,6 +4959,8 @@ body.home-resizing-row * {
 .folder-count {
   max-width: 100%;
   overflow: hidden;
+  color: #8b7b61;
+  font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -5031,7 +4981,6 @@ body.home-resizing-row * {
 .reader-visual-caption:focus-visible .reader-visual-caption-text { background: #f5e3a6; outline: 1px solid #b58421; border-radius: 3px; }
 .reader-visual.is-selected { box-shadow: 0 0 0 2px #b18c48; }
 .reader-visual-caption.is-selected .reader-visual-caption-text { outline: 2px solid #986811; border-radius: 3px; }
-.reader-image-frame { position: relative; }
 .reader-visual-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
 .reader-visual-region { fill: transparent; stroke: transparent; stroke-width: 2; vector-effect: non-scaling-stroke; pointer-events: all; cursor: pointer; }
 .reader-visual-region.is-active, .reader-visual-region:focus-visible { fill: rgb(197 146 50 / 22%); stroke: #ac7b25; outline: none; }
@@ -5040,7 +4989,6 @@ body.home-resizing-row * {
 .reader-visual-dialog::backdrop { background: rgb(0 0 0 / 60%); }
 .reader-visual-dialog .reader-visual { margin-top: .5rem; }
 .reader-visual-dialog .reader-visual > img { max-width: none; max-height: none; cursor: default; }
-.reader-visual-dialog-close { display: block; margin-left: auto; }
 /* 图表目录卡片：外框与内边距由 .reader-sidebar-card 提供，内部对齐文内检索卡片 */
 .reader-chapter-catalog { min-width: 0; }
 .reader-chapter-catalog[hidden] { display: none; }
@@ -5079,6 +5027,8 @@ body.home-resizing-row * {
 .reader-visual-catalog-page { flex-shrink: 0; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .reader-visual :focus-visible, .reader-visual-catalog :focus-visible { outline: 2px solid #a57525; outline-offset: 2px; }
 .reader-visual-dialog-close {
+  display: block;
+  margin-left: auto;
   border: 1px solid #d2c8b6;
   border-radius: .4rem;
   background: #f8f6ef;

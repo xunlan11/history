@@ -782,9 +782,8 @@ function renderChronicleLlmEntries(entries, warnings = [], container = chronicle
     const dateLabel = getChronicleDateLabel(entry);
     const sameDay = Boolean(entry.sameDay) || (index > 0 && dateLabel === getChronicleDateLabel(list[index - 1]));
 
-    result.className = "result-item chronicle-item";
+    result.className = "result-item";
     title.textContent = sameDay ? `同日：${dateLabel}` : dateLabel;
-    summary.className = "chronicle-summary";
     summary.textContent = `${entry.summary || entry.event || "史事待核"} `;
     summary.append(buildCitationMarkers(entry));
 
@@ -1008,6 +1007,7 @@ function conversationRetrievalMatches(request) {
 }
 
 function renderConversationRetrieval(matches, query, container) {
+  container.classList.add("conversation-answer-retrieval");
   const section = document.createElement("section");
   section.className = "conversation-retrieval";
   const title = document.createElement("p");
@@ -1226,7 +1226,6 @@ function renderConversationTurns() {
   turns.forEach((turn, index) => {
     const article = document.createElement("article");
     article.className = "conversation-turn";
-    article.dataset.turnId = turn.id;
     article.setAttribute("aria-label", "第 " + (index + 1) + " 轮");
     const question = document.createElement("div");
     question.className = "conversation-question";

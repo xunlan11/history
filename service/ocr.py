@@ -496,15 +496,20 @@ def process_document(
     return [result], 1
 
 
+def _load_fitz():
+    try:
+        import pymupdf as fitz
+    except ImportError as exc:
+        raise RuntimeError("未安装 PDF 拆页组件 PyMuPDF") from exc
+    return fitz
+
+
 def process_pdf(
     path: Path,
     task_id: str,
     quick_read: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
-    try:
-        import pymupdf as fitz
-    except ImportError as exc:
-        raise RuntimeError("未安装 PDF 拆页组件 PyMuPDF") from exc
+    fitz = _load_fitz()
 
     pages: list[dict[str, Any]] = []
     doc = fitz.open(path)
@@ -570,10 +575,7 @@ def build_metadata_candidate(path: Path, on_progress: Any = None) -> dict[str, A
         result = recognize_image(path, page_number=1, quick_read=True, on_progress=page_report(0, 1))
         return {"text": str(result.get("text") or ""), "pagesRead": 1, "totalPages": 1}
 
-    try:
-        import pymupdf as fitz
-    except ImportError as exc:
-        raise RuntimeError("未安装 PDF 拆页组件 PyMuPDF") from exc
+    fitz = _load_fitz()
 
     temp_dir = STORAGE_DIR / "temp"
     temp_dir.mkdir(parents=True, exist_ok=True)

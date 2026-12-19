@@ -91,7 +91,6 @@ function waitForUploadRetry(delay, signal) {
 
 function createUploadRow(state) {
   const row = document.querySelector("#upload-file-template").content.firstElementChild.cloneNode(true);
-  row.dataset.uploadId = state.id;
   row.querySelector(".file-picker-name").textContent = state.file.name;
   row.querySelector(".file-picker-name").title = state.file.name;
   if (state.existing) {
@@ -427,7 +426,6 @@ function refreshDocumentCardStatusIndicators(documentId) {
     card.classList.toggle("is-preparing", Boolean(!uploadText && preparationText));
     const pages = card.querySelector(".book-pages");
     if (pages) {
-      pages.classList.toggle("is-status", Boolean(text));
       if (text) {
         pages.textContent = shortenDocumentCardStatus(text);
         pages.title = text;
