@@ -44,6 +44,6 @@ uv run python scripts/storage.py restore storage/backups/history-backup-YYYYMMDD
 
 1. 编年。
 2. 水印。
-3. 检索。
+3. 嵌入检索。
 4. 章节目录、图表目录。
 5. 补充上传。
